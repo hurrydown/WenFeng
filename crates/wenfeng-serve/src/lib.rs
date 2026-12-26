@@ -2152,6 +2152,58 @@ fn validate_sampling_request(val: &JsonVal, require_max_tokens: bool) -> Result<
     validate_sampling_request_ex(val, require_max_tokens, false)
 }
 
+// Pure resolver for the `text.format` /
+// `response_format` directive shared by the chat and responses handlers, so the
+// schema-presence matrix is unit-testable. The two endpoints historically differ
+// in schema-field precedence (chat: `json_schema.schema` first with top-level
+// `schema` as fallback; responses: top-level `schema` first) — the resolver keeps
+// both precedence orders, so unifying resolution affects only malformed requests
+// carrying both fields; well-formed requests are byte-for-byte unchanged.
+enum FormatDirective<'a> {
+    /// No directive, or `type` missing/non-string/not a JSON type — callers do nothing.
+    NotSet,
+    /// `json_object`: strict generic JSON grammar; no schema involved.
+    GenericJson(&'a JsonVal),
+    /// `json_schema`: `schema` is `None` when no schema object is provided at all
+    /// (the responses endpoint must reject that with 400; chat keeps its historical
+    /// skip-and-degrade behavior). `schema: Some(_)` includes `null`/scalar values —
+    /// those stay rejected downstream by the non-object schema check.
+    JsonSchema {
+        rf: &'a JsonVal,
+        schema: Option<&'a JsonVal>,
+    },
+}
+
+fn resolve_format_directive(val: &JsonVal, responses_endpoint: bool) -> FormatDirective<'_> {
+    let rf = if responses_endpoint {
+        val.get("text")
+            .and_then(|t| t.get("format"))
+            .or_else(|| val.get("response_format"))
+    } else {
+        val.get("response_format")
+    };
+    let Some(rf) = rf else {
+        return FormatDirective::NotSet;
+    };
+    let Some(rft) = rf.get("type").and_then(|v| v.as_str()) else {
+        return FormatDirective::NotSet;
+    };
+    match rft {
+        "json_object" => FormatDirective::GenericJson(rf),
+        "json_schema" => {
+            let top = rf.get("schema");
+            let inner = rf.get("json_schema").and_then(|js| js.get("schema"));
+            let schema = if responses_endpoint {
+                top.or(inner)
+            } else {
+                inner.or(top)
+            };
+            FormatDirective::JsonSchema { rf, schema }
+        }
+        _ => FormatDirective::NotSet,
+    }
+}
+
 fn validate_sampling_request_ex(
     val: &JsonVal,
     require_max_tokens: bool,
@@ -2228,16 +2280,57 @@ fn validate_sampling_request_ex(
             if !matches!(rft, "text" | "json_object" | "json_schema" | "vision_box_2d") {
                 return Err(("response_format", "unsupported response_format.type (expected text, json_object, json_schema, or vision_box_2d)"));
             }
-            if rft == "json_schema"
-                && rf.get("json_schema").and_then(|js| js.get("schema")).or_else(|| rf.get("schema")).is_none()
-            {
-                return Err(("response_format", "response_format type 'json_schema' requires a schema object"));
+            if rft == "json_schema" {
+                // Fail-closed (issue #19): the schema must be present AND a JSON
+                // object. `schema:null`/scalar used to pass this presence check and then
+                // silently degrade to the generic JSON grammar (no 400).
+                let schema_val = rf
+                    .get("json_schema")
+                    .and_then(|js| js.get("schema"))
+                    .or_else(|| rf.get("schema"));
+                match schema_val {
+                    None => {
+                        return Err(("response_format", "response_format type 'json_schema' requires a schema object"));
+                    }
+                    Some(sv) if !matches!(sv, JsonVal::Obj(_)) => {
+                        return Err(("response_format", "response_format json_schema 'schema' must be a JSON object"));
+                    }
+                    _ => {}
+                }
             }
         }
     }
     if let Some(tv) = val.get("tools") {
-        if !matches!(tv, JsonVal::Null) && tv.as_arr().is_none() {
-            return Err(("tools", "tools must be an array"));
+        if !matches!(tv, JsonVal::Null) {
+            let Some(arr) = tv.as_arr() else {
+                return Err(("tools", "tools must be an array"));
+            };
+            // Validation used to be array-only, so malformed elements
+            // (scalars, or objects whose 'function'/top-level 'name' is missing,
+            // empty or non-string) were interpolated verbatim into the "## Tools"
+            // prompt block while silently missing from valid_tool_names. Fail
+            // closed with 400 instead. Both accepted shapes stay accepted:
+            // OpenAI {"type":"function","function":{...,"name":...}} and flat/
+            // Anthropic-style {"name":..., ...} with a non-empty string name.
+            for item in arr {
+                if item.as_obj().is_none() {
+                    return Err((
+                        "tools",
+                        "each tools element must be a JSON object",
+                    ));
+                }
+                let fn_val = item.get("function").unwrap_or(item);
+                let has_name = fn_val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|n| !n.is_empty());
+                if !has_name {
+                    return Err((
+                        "tools",
+                        "each tools element requires a non-empty string 'name' (inside 'function' or at top level)",
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -3157,32 +3250,52 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &AppState, body: &str)
     let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
     params.has_tools = has_tools;
     // Parse OpenAI `response_format` (`json_object` / `json_schema` / `vision_box_2d`) and align to official `## Response Format:` section!
+    // v1.14.1 added `vision_box_2d` — handled before the shared resolver below
+    // (resolve_format_directive returns NotSet for any other type, so the two
+    // branches never both fire).
+    // (Directive/schema resolution shared with the responses endpoint via
+    // `resolve_format_directive`; chat behavior unchanged, including the historical
+    // skip when a `json_schema` request carries no schema.)
     if let Some(rf) = val.get("response_format") {
-        if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
-            if rft == "vision_box_2d" {
-                params.json_strict = true;
-                params.json_schema = vision_box_2d_schema();
-                let note = "## Response Format:\n\nReturn ONLY a JSON object with fields {\"status\":\"DETECTED\"|\"NOT_DETECTED\",\"summary\":string,\"items\":[{\"label\":string,\"box_2d\":[y_min,x_min,y_max,x_max],\"confidence\":number}]}. Coordinates MUST be integers normalized to 0..1000 (top-left origin). If the target is absent, return status=\"NOT_DETECTED\" and items=[].";
-                inject_system_note(&mut messages, note);
-            } else if rft == "json_object" || rft == "json_schema" {
-                params.json_strict = true;
-                if rft == "json_schema" {
-                    let schema_val = rf
-                        .get("json_schema")
-                        .and_then(|js| js.get("schema"))
-                        .or_else(|| rf.get("schema"));
-                    if let Some(sv) = schema_val {
-                        if let Some(compiled) = crate::grammar::JsonSchemaSpec::from_json_val(sv) {
-                            params.json_schema = Some(Arc::new(compiled));
-                        }
+        if rf.get("type").and_then(|v| v.as_str()) == Some("vision_box_2d") {
+            params.json_strict = true;
+            params.json_schema = vision_box_2d_schema();
+            let note = "## Response Format:\n\nReturn ONLY a JSON object with fields {\"status\":\"DETECTED\"|\"NOT_DETECTED\",\"summary\":string,\"items\":[{\"label\":string,\"box_2d\":[y_min,x_min,y_max,x_max],\"confidence\":number}]}. Coordinates MUST be integers normalized to 0..1000 (top-left origin). If the target is absent, return status=\"NOT_DETECTED\" and items=[].";
+            inject_system_note(&mut messages, note);
+        }
+    }
+    match resolve_format_directive(&val, false) {
+        FormatDirective::NotSet => {}
+        FormatDirective::GenericJson(rf) => {
+            params.json_strict = true;
+            let note = format!(
+                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                rf.to_python_json_string()
+            );
+            inject_system_note(&mut messages, &note);
+        }
+        FormatDirective::JsonSchema { rf, schema } => {
+            params.json_strict = true;
+            if let Some(sv) = schema {
+                // Fail-closed (issue #19): schemas the byte-level constraint
+                // FSM cannot faithfully enforce are rejected with 400 instead of
+                // silently degrading to the generic JSON grammar.
+                match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
+                    Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
+                    Err(reason) => {
+                        let err_body = format!(
+                            "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
+                            json_escape(&reason)
+                        );
+                        return send_http(stream, "400 Bad Request", "application/json", &err_body);
                     }
                 }
-                let note = format!(
-                    "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-                    rf.to_python_json_string()
-                );
-                inject_system_note(&mut messages, &note);
             }
+            let note = format!(
+                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                rf.to_python_json_string()
+            );
+            inject_system_note(&mut messages, &note);
         }
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
@@ -4816,30 +4929,52 @@ fn handle_responses_api(stream: &mut TcpStream, state: &AppState, body: &str) ->
     let (mut params, effort_str) = extract_sampling(&val, state, false);
     params.has_tools = has_tools;
     // Support OpenAI Responses native `text.format` AND `response_format` (`json_object` / `json_schema`)!
-    let fmt_val = val
-        .get("text")
-        .and_then(|t| t.get("format"))
-        .or_else(|| val.get("response_format"));
-    if let Some(rf) = fmt_val {
-        if let Some(rft) = rf.get("type").and_then(|v| v.as_str()) {
-            if rft == "json_object" || rft == "json_schema" {
-                params.json_strict = true;
-                if rft == "json_schema" {
-                    let schema_val = rf
-                        .get("schema")
-                        .or_else(|| rf.get("json_schema").and_then(|js| js.get("schema")));
-                    if let Some(sv) = schema_val {
-                        if let Some(compiled) = crate::grammar::JsonSchemaSpec::from_json_val(sv) {
-                            params.json_schema = Some(Arc::new(compiled));
+    // (Directive/schema resolution shared with the chat endpoint via
+    // `resolve_format_directive`.)
+    match resolve_format_directive(&val, true) {
+        FormatDirective::NotSet => {}
+        FormatDirective::GenericJson(rf) => {
+            params.json_strict = true;
+            let note = format!(
+                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                rf.to_python_json_string()
+            );
+            inject_system_note(&mut messages, &note);
+        }
+        FormatDirective::JsonSchema { rf, schema } => {
+            params.json_strict = true;
+            match schema {
+                Some(sv) => {
+                    // Fail-closed here too (issue #19): this responses-path
+                    // call site used the silent from_json_val fallback;
+                    // same strict validation + 400 as the chat path above.
+                    match crate::grammar::JsonSchemaSpec::validate_strict(sv) {
+                        Ok(compiled) => params.json_schema = Some(Arc::new(compiled)),
+                        Err(reason) => {
+                            let err_body = format!(
+                                "{{\"error\":{{\"message\":\"Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
+                                json_escape(&reason)
+                            );
+                            return send_http(stream, "400 Bad Request", "application/json", &err_body);
                         }
                     }
                 }
-                let note = format!(
-                    "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-                    rf.to_python_json_string()
-                );
-                inject_system_note(&mut messages, &note);
+                None => {
+                    // Fail-closed (issue #19) on the responses
+                    // endpoint — `json_schema` without any schema object used to skip
+                    // validation and silently serve the generic JSON grammar with 200.
+                    // Rejected before streaming starts, so even stream=true gets a JSON
+                    // 400 instead of an SSE stream. `schema:null`/scalar keep their
+                    // existing 400 via the non-object check in validate_strict above.
+                    let err_body = "{\"error\":{\"message\":\"Missing json_schema: format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar.\",\"type\":\"invalid_request_error\",\"param\":\"text.format\",\"code\":\"invalid_json_schema\"}}";
+                    return send_http(stream, "400 Bad Request", "application/json", err_body);
+                }
             }
+            let note = format!(
+                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                rf.to_python_json_string()
+            );
+            inject_system_note(&mut messages, &note);
         }
     }
     apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
@@ -7930,6 +8065,160 @@ mod tests {
         }
         out.push_str(&f.finish());
         assert_eq!(out, "Hello world ");
+    }
+
+    // ---- Validator fail-closed + top_p=0 (issue #19) ----
+
+    #[test]
+    fn test_validate_sampling_top_p_and_json_schema() {
+        // top_p=0 is valid OpenAI ([0,1]); out-of-range still rejected.
+        let ok0 = crate::json::parse_json(r#"{"top_p":0}"#).unwrap();
+        assert!(validate_sampling_request(&ok0, false).is_ok());
+        let ok1 = crate::json::parse_json(r#"{"top_p":1}"#).unwrap();
+        assert!(validate_sampling_request(&ok1, false).is_ok());
+        for bad in [r#"{"top_p":-0.1}"#, r#"{"top_p":1.5}"#, r#"{"top_p":"0.5"}"#] {
+            let v = crate::json::parse_json(bad).unwrap();
+            assert!(validate_sampling_request(&v, false).is_err(), "{bad} must be rejected");
+        }
+        // json_schema: schema:null / scalar / missing now rejected at validation time.
+        for bad in [
+            r#"{"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":null}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":"nope"}}}"#,
+            r#"{"response_format":{"type":"json_schema","json_schema":{"name":"s"}}}"#,
+        ] {
+            let v = crate::json::parse_json(bad).unwrap();
+            assert!(validate_sampling_request(&v, false).is_err(), "{bad} must be rejected");
+        }
+        // A supported flat schema still passes validation.
+        let ok = crate::json::parse_json(
+            r#"{"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}}}"#,
+        ).unwrap();
+        assert!(validate_sampling_request(&ok, false).is_ok());
+    }
+
+    // ---- Responses `text.format` fail-closed matrix (issue #19) ----
+
+    #[test]
+    fn test_resolve_format_directive_matrix() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        // Missing text / format:null / non-object text / non-JSON type — callers do
+        // nothing (behavior unchanged on both endpoints).
+        for s in [
+            "{}",
+            r#"{"text":null}"#,
+            r#"{"text":{"format":null}}"#,
+            r#"{"text":42}"#,
+            r#"{"text":{"format":{"type":"text"}}}"#,
+            r#"{"text":{"format":{}}}"#,
+        ] {
+            assert!(
+                matches!(resolve_format_directive(&p(s), true), FormatDirective::NotSet),
+                "{s} must be NotSet"
+            );
+        }
+        // json_object — strict generic JSON, no schema involved (unchanged).
+        assert!(matches!(
+            resolve_format_directive(&p(r#"{"text":{"format":{"type":"json_object"}}}"#), true),
+            FormatDirective::GenericJson(_)
+        ));
+        // json_schema with the schema key missing entirely — schema None (the exact
+        // input that used to silently serve generic JSON 200; responses now 400s).
+        assert!(matches!(
+            resolve_format_directive(&p(r#"{"text":{"format":{"type":"json_schema"}}}"#), true),
+            FormatDirective::JsonSchema { schema: None, .. }
+        ));
+        // json_schema wrapper present but inner schema missing — also None.
+        assert!(matches!(
+            resolve_format_directive(
+                &p(r#"{"text":{"format":{"type":"json_schema","json_schema":{"name":"s"}}}}"#),
+                true
+            ),
+            FormatDirective::JsonSchema { schema: None, .. }
+        ));
+        // schema:null / scalar must still resolve to Some (rejected downstream as a
+        // non-object schema — existing 400 behavior preserved).
+        assert!(matches!(
+            resolve_format_directive(
+                &p(r#"{"text":{"format":{"type":"json_schema","schema":null}}}"#),
+                true
+            ),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Null), .. }
+        ));
+        assert!(matches!(
+            resolve_format_directive(
+                &p(r#"{"text":{"format":{"type":"json_schema","schema":"nope"}}}"#),
+                true
+            ),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Str(_)), .. }
+        ));
+        // A valid flat schema resolves to Some(object).
+        assert!(matches!(
+            resolve_format_directive(
+                &p(r#"{"text":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}}}}}}"#),
+                true
+            ),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Obj(_)), .. }
+        ));
+        // Precedence when both fields are present (malformed coexistence): responses
+        // prefers top-level `schema`; chat prefers `json_schema.schema`. Both endpoints
+        // read `response_format`, so the coexistence fixture lives there.
+        let both = p(
+            r#"{"response_format":{"type":"json_schema","schema":{"type":"object"},"json_schema":{"name":"s","schema":"inner"}}}"#,
+        );
+        assert!(matches!(
+            resolve_format_directive(&both, true),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Obj(_)), .. }
+        ));
+        assert!(matches!(
+            resolve_format_directive(&both, false),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Str(_)), .. }
+        ));
+        // Responses falls back to `response_format` when `text.format` is absent
+        // (alias behavior unchanged).
+        assert!(matches!(
+            resolve_format_directive(
+                &p(r#"{"response_format":{"type":"json_schema","schema":{"type":"object"}}}"#),
+                true
+            ),
+            FormatDirective::JsonSchema { schema: Some(JsonVal::Obj(_)), .. }
+        ));
+        // Chat endpoint never looks at `text.format` (unchanged).
+        assert!(matches!(
+            resolve_format_directive(&p(r#"{"text":{"format":{"type":"json_object"}}}"#), false),
+            FormatDirective::NotSet
+        ));
+    }
+
+    // ---- Tools element shape validation (issue #19) ----
+
+    #[test]
+    fn test_validate_tools_element_shape() {
+        // Accepted shapes: OpenAI wrapped, flat, and Anthropic-style (name at top level).
+        for ok in [
+            r#"{"tools":[{"type":"function","function":{"name":"f1","parameters":{"type":"object"}}}]}"#,
+            r#"{"tools":[{"name":"f1","description":"d"}]}"#,
+            r#"{"tools":[{"type":"function","namespace":{"name":"ns"},"function":{"name":"f1"}}]}"#,
+            r#"{"tools":[]}"#,
+            r#"{"tools":null}"#,
+        ] {
+            let v = crate::json::parse_json(ok).unwrap();
+            assert!(validate_sampling_request(&v, false).is_ok(), "{ok} must be accepted");
+        }
+        // Malformed elements must fail closed (400), not be interpolated into the prompt.
+        for bad in [
+            r#"{"tools":[1,2]}"#,
+            r#"{"tools":["get_weather"]}"#,
+            r#"{"tools":[{}]}"#,
+            r#"{"tools":[{"type":"function"}]}"#,
+            r#"{"tools":[{"type":"function","function":{}}]}"#,
+            r#"{"tools":[{"type":"function","function":{"name":""}}]}"#,
+            r#"{"tools":[{"type":"function","function":{"name":42}}]}"#,
+            r#"{"tools":[{"type":"function","function":null,"name":"x"}]}"#,
+            r#"{"tools":[{"name":"ok"},{"description":"missing name"}]}"#,
+        ] {
+            let v = crate::json::parse_json(bad).unwrap();
+            assert!(validate_sampling_request(&v, false).is_err(), "{bad} must be rejected");
+        }
     }
 
     #[test]

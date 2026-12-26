@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::json::JsonVal;
+use crate::json::{JsonObj, JsonVal};
 use crate::tokenizer::{BpeTokenizer, TOK_EOS, TOK_THINK_END};
 
 /// Bitmask of allowed JSON value types for a compiled JSON Schema property.
@@ -90,6 +90,57 @@ impl JsonSchemaSpec {
             }
         }
         Self::resolve_ref(root, cur, depth + 1)
+    }
+
+    /// Fail-closed `$ref` resolution for the strict engine (`validate_strict`).
+    ///
+    /// Unlike `resolve_ref` (which silently keeps the original node for foreign or
+    /// missing pointers), this rejects: a non-string `$ref`, any pointer that is not
+    /// local (`#/...`), any pointer whose first segment is not `$defs`/`definitions`,
+    /// a target that does not resolve, chains longer than 8 hops, and cycles (the
+    /// same raw pointer seen twice in one chain). Returns `Ok(None)` when the node
+    /// carries no `$ref`, otherwise `Ok(Some(target))` pointing at the fully
+    /// resolved terminal subtree. Bounded recursion: at most one frame per hop.
+    fn resolve_ref_strict<'a>(
+        root: &'a JsonVal,
+        node: &'a JsonVal,
+        visited: &mut Vec<&'a str>,
+    ) -> Result<Option<&'a JsonVal>, String> {
+        let Some(ref_val) = node.get("$ref") else {
+            // Terminal node reached. `Ok(None)` only when no hop was followed at
+            // all (caller's node carried no `$ref`); after ≥1 hop this node IS
+            // the fully-resolved target.
+            return Ok(if visited.is_empty() { None } else { Some(node) });
+        };
+        let ref_str = ref_val.as_str().ok_or("'$ref' must be a string")?;
+        if visited.contains(&ref_str) {
+            return Err(format!("'$ref' cycle detected at '{ref_str}'"));
+        }
+        if visited.len() >= 8 {
+            return Err("'$ref' chain exceeds the maximum depth of 8".into());
+        }
+        visited.push(ref_str);
+        let Some(ptr) = ref_str.strip_prefix("#/") else {
+            return Err(format!("'$ref' '{ref_str}' is not a local pointer; only '#/$defs/...' and '#/definitions/...' are allowed by the strict constraint engine"));
+        };
+        let mut segs = ptr.split('/');
+        // `split` always yields at least one item; an empty first segment fails the
+        // `$defs`/`definitions` check below.
+        let first = segs.next().unwrap_or("");
+        if first != "$defs" && first != "definitions" {
+            return Err(format!("'$ref' '{ref_str}' targets '{first}'; only '#/$defs/...' and '#/definitions/...' are allowed by the strict constraint engine"));
+        }
+        let mut cur = root;
+        for seg in std::iter::once(first).chain(segs) {
+            let decoded = seg.replace("~1", "/").replace("~0", "~");
+            match cur.get(&decoded) {
+                Some(next) => cur = next,
+                None => {
+                    return Err(format!("'$ref' target '{ref_str}' does not resolve against the root schema"))
+                }
+            }
+        }
+        Self::resolve_ref_strict(root, cur, visited)
     }
 
     /// Compiles a root-object JSON Schema `JsonVal` into a fast byte-level constraint table.
@@ -184,6 +235,193 @@ impl JsonSchemaSpec {
             required_mask,
             additional_properties,
         })
+    }
+
+    /// Fail-closed structural validation (issue #19) for `json_schema` requests.
+    ///
+    /// `from_json_val` returns `None` for anything it cannot express and callers used to
+    /// silently degrade to the generic JSON grammar — the client asked for strict schema
+    /// enforcement and got a laxer one with no signal. `validate_strict` instead rejects
+    /// (Err(reason)) every construct the byte-level FSM cannot faithfully enforce, so the
+    /// HTTP layer can answer 400. Supported subset (unchanged from `from_json_val`):
+    /// flat root object, 1..=64 properties, per-property `type` (string or array of the
+    /// seven JSON type names), all-string `enum`, `anyOf` of typed subschemas (no enum),
+    /// `required` naming declared properties, boolean `additionalProperties`.
+    ///
+    /// A root-level `$ref` is accepted when it points at a local
+    /// `#/$defs/`/`#/definitions/` subtree that explicitly resolves (bounded, acyclic);
+    /// the resolved target must itself satisfy the flat subset above. Foreign/missing/
+    /// cyclic refs and property-level refs are still rejected.
+    pub fn validate_strict(schema: &JsonVal) -> Result<Self, String> {
+        fn valid_type(t: &JsonVal) -> Result<(), String> {
+            match t {
+                JsonVal::Str(s) => match s.as_str() {
+                    "string" | "number" | "integer" | "boolean" | "array" | "object" | "null" => Ok(()),
+                    _ => Err("unknown JSON type name (expected string/number/integer/boolean/array/object/null)".into()),
+                },
+                JsonVal::Arr(a) => {
+                    if a.is_empty() {
+                        return Err("'type' array must not be empty".into());
+                    }
+                    for it in a {
+                        valid_type(it)?;
+                    }
+                    Ok(())
+                }
+                _ => Err("'type' must be a string or an array of strings".into()),
+            }
+        }
+        // Fail-closed keyword allowlists, replacing the old denylist
+        // (`reject_unenforced`), which let any keyword absent from the list — `pattern`,
+        // `format`, `const`, `minimum`, `items`-adjacent combinators — slip through
+        // `from_json_val`, which silently ignores it. Root-level keywords are checked
+        // separately from per-property/anyOf-subschema keywords.
+        //
+        // Root allowlist = exactly the keywords `from_json_val` faithfully enforces at
+        // the top level (type/properties/required/additionalProperties) plus the
+        // documentation-only ones the compiler provably ignores (description/title/default/
+        // $schema) and the `$defs`/`definitions` containers the `$ref` resolution
+        // dereferences (a bare container is inert; `$ref` itself is handled — and
+        // validated — by the `resolve_ref_strict` entry check before this point, so it
+        // is not listed here and a root schema with both stays accepted).
+        const ALLOWED_ROOT_KEYWORDS: [&str; 10] = [
+            "$schema",
+            "$defs",
+            "additionalProperties",
+            "default",
+            "definitions",
+            "description",
+            "properties",
+            "required",
+            "title",
+            "type",
+        ];
+        // Per-property / anyOf-subschema allowlist: only keywords the compiler reads for
+        // property validation. `enum`/`anyOf` keep their dedicated checks (all-string
+        // enum; no enum inside anyOf); `description`/`title`/`default` stay accepted
+        // because the compiler provably ignores them. `$ref` is deliberately absent:
+        // property-level refs are not enforced by `from_json_val` and stay rejected.
+        // Every other keyword (`pattern`, `const`, `format`, `minimum`/`maximum`/...,
+        // `items`, `oneOf`, `allOf`, `not`, `patternProperties`, `dependencies`,
+        // `propertyNames`, `if`/`then`/`else`, `contains`, `unevaluatedProperties`,
+        // nested `properties`, ...) now errors here instead of being silently ignored.
+        const ALLOWED_PROPERTY_KEYWORDS: [&str; 8] = [
+            "$schema",
+            "additionalProperties",
+            "anyOf",
+            "default",
+            "description",
+            "enum",
+            "title",
+            "type",
+        ];
+        let check_keywords = |obj: &JsonObj, allowed: &[&str], where_: &str| -> Result<(), String> {
+            for (k, _) in obj {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(format!("{where_}: '{k}' is not supported by the strict constraint engine"));
+                }
+            }
+            Ok(())
+        };
+
+        // A root-level `$ref` is accepted only when it resolves to a local
+        // `#/$defs/`/`#/definitions/` subtree (explicitly validated: local pointer,
+        // resolvable, depth <= 8, acyclic); the resolved target is then validated
+        // exactly like an inline schema, and the final `from_json_val` compile uses
+        // the same resolution. Property-level `$ref` stays rejected: it is not in
+        // `ALLOWED_PROPERTY_KEYWORDS` (allowlist; unchanged semantics). Non-`$ref`
+        // schemas keep their previous behaviour, now fail-closed on unknown keywords.
+        let mut visited: Vec<&str> = Vec::new();
+        let obj = match Self::resolve_ref_strict(schema, schema, &mut visited)? {
+            Some(target) => target
+                .as_obj()
+                .ok_or("'$ref' target must be a JSON object")?,
+            None => schema.as_obj().ok_or("'schema' must be a JSON object")?,
+        };
+        // Root keywords outside the allowlist are rejected (fail-closed) before any
+        // other check, so unenforced keywords can never be silently ignored.
+        check_keywords(obj, &ALLOWED_ROOT_KEYWORDS, "'schema'")?;
+        let props_obj = obj
+            .get("properties")
+            .and_then(|v| v.as_obj())
+            .ok_or("'schema' must define a 'properties' object")?;
+        if props_obj.is_empty() {
+            return Err("'properties' must not be empty".into());
+        }
+        if props_obj.len() > 64 {
+            return Err("'schema' supports at most 64 properties".into());
+        }
+        if let Some(ap) = obj.get("additionalProperties") {
+            if !matches!(ap, JsonVal::Bool(_)) {
+                return Err("'additionalProperties' must be a boolean (object form is not enforced)".into());
+            }
+        }
+        if let Some(req) = obj.get("required").and_then(|v| v.as_arr()) {
+            for r in req {
+                let Some(rk) = r.as_str() else {
+                    return Err("'required' entries must be strings".into());
+                };
+                if props_obj.get(rk).is_none() {
+                    return Err(format!("'required' names unknown property '{rk}'"));
+                }
+            }
+        }
+        for (k, pv) in props_obj {
+            let where_ = format!("property '{k}'");
+            if k.contains('"') || k.contains('\\') {
+                return Err(format!(
+                    "property name '{k}' contains '\"' or '\\', which the byte-level constraint FSM cannot encode"
+                ));
+            }
+            let pobj = pv
+                .as_obj()
+                .ok_or_else(|| format!("{where_} schema must be a JSON object"))?;
+            check_keywords(pobj, &ALLOWED_PROPERTY_KEYWORDS, &where_)?;
+            if let Some(t) = pobj.get("type") {
+                valid_type(t).map_err(|e| format!("{where_}: {e}"))?;
+            }
+            if let Some(en) = pobj.get("enum") {
+                let arr = en
+                    .as_arr()
+                    .ok_or_else(|| format!("{where_}: 'enum' must be an array"))?;
+                if arr.is_empty() {
+                    return Err(format!("{where_}: 'enum' must not be empty"));
+                }
+                for ev in arr {
+                    if ev.as_str().is_none() {
+                        return Err(format!(
+                            "{where_}: only all-string 'enum' is enforced (non-string values are silently ignored today)"
+                        ));
+                    }
+                }
+            }
+            if let Some(any) = pobj.get("anyOf") {
+                let arr = any
+                    .as_arr()
+                    .ok_or_else(|| format!("{where_}: 'anyOf' must be an array"))?;
+                if arr.is_empty() {
+                    return Err(format!("{where_}: 'anyOf' must not be empty"));
+                }
+                for sub in arr {
+                    let sobj = sub
+                        .as_obj()
+                        .ok_or_else(|| format!("{where_}: 'anyOf' entries must be JSON objects"))?;
+                    // anyOf subschemas are allowlist-checked too — the compiler only
+                    // reads their `type`, so anything else must not slip through.
+                    check_keywords(sobj, &ALLOWED_PROPERTY_KEYWORDS, &format!("{where_} anyOf"))?;
+                    if sobj.get("enum").is_some() {
+                        return Err(format!(
+                            "{where_}: 'enum' inside 'anyOf' is not enforced by the strict constraint engine"
+                        ));
+                    }
+                    if let Some(t) = sobj.get("type") {
+                        valid_type(t).map_err(|e| format!("{where_} anyOf: {e}"))?;
+                    }
+                }
+            }
+        }
+        Self::from_json_val(schema)
+            .ok_or_else(|| String::from("'schema' rejected by the constraint compiler"))
     }
 
     #[inline]
@@ -1208,5 +1446,204 @@ mod tests {
         // Trailing edge whitespace padding must be rejected; only EOS allowed!
         assert!(fsm.try_step_token(11, &vocab).is_none());
         assert!(fsm.try_step_token(TOK_EOS, &vocab).is_some());
+    }
+
+    // ---- Fail-closed json_schema validation (issue #19) ----
+
+    fn schema_val(json: &str) -> JsonVal {
+        crate::json::parse_json(json).expect("valid test json")
+    }
+
+    #[test]
+    fn test_validate_strict_accepts_supported_flat_schema() {
+        // A representative supported schema shape (flat object, string type + all-string enum + required)
+        // must still compile — fail-closed must not regress valid strict requests.
+        let v = schema_val(r#"{"type":"object","properties":{"k0":{"type":"string","enum":["v0_a","v0_b"]},"n1":{"type":"integer"}},"required":["k0"],"additionalProperties":false}"#);
+        let compiled = JsonSchemaSpec::validate_strict(&v).expect("supported schema must compile");
+        assert_eq!(compiled.props.len(), 2);
+        assert_eq!(compiled.required_mask, 1);
+        assert!(!compiled.additional_properties);
+        // anyOf of typed subschemas stays supported.
+        let v2 = schema_val(r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#);
+        assert!(JsonSchemaSpec::validate_strict(&v2).is_ok());
+    }
+
+    #[test]
+    fn test_validate_strict_rejects_unsupported_schemas() {
+        // schema:null / scalar — the old presence-only check let these through.
+        assert!(JsonSchemaSpec::validate_strict(&JsonVal::Null).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#""nope""#)).is_err());
+        // {} / missing properties / empty properties
+        assert!(JsonSchemaSpec::validate_strict(&schema_val("{}")).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{}}"#)).is_err());
+        // >64 properties
+        let mut props = String::from(r#"{"type":"object","properties":{"#);
+        for i in 0..65 {
+            if i > 0 { props.push(','); }
+            props.push_str(&format!("\"k{i}\":{{\"type\":\"string\"}}"));
+        }
+        props.push_str("}}");
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(&props)).is_err());
+        // non-string enum values (silently ignored before → now 400)
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"enum":[1,2]}}}"#)).is_err());
+        // required naming an unknown property (silently ignored before → now 400)
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["b"]}"#)).is_err());
+        // additionalProperties object form (defaults true before → now 400)
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}}"#)).is_err());
+        // $ref anywhere
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/definitions/x"}"##)).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"type":"object","properties":{"a":{"$ref":"#/x"}}}"##)).is_err());
+        // nested properties/items not enforced → reject instead of silent degrade
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string"}}}}}"#)).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"type":"array","items":{"type":"string"}}}}"#)).is_err());
+        // enum inside anyOf not enforced → reject
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"string","enum":["x"]}]}}}"#)).is_err());
+        // property name with " or \ (FSM cannot encode)
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a\"b":{"type":"string"}}}"#)).is_err());
+        // unknown type name
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r#"{"type":"object","properties":{"a":{"type":"date"}}}"#)).is_err());
+    }
+
+    // ---- Local $ref/$defs acceptance within the strict flat subset ----
+
+    #[test]
+    fn test_validate_strict_accepts_resolvable_local_refs_within_flat_subset() {
+        // Root `$ref` to a local `#/$defs/` subtree inside the strict flat subset
+        // compiles, and the compiled spec enforces the resolved target.
+        let v = schema_val(
+            r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"object","properties":{"a":{"type":"string"},"n":{"type":"integer"}},"required":["a"],"additionalProperties":false}}}"##,
+        );
+        let compiled = JsonSchemaSpec::validate_strict(&v).expect("local $ref schema must compile");
+        assert_eq!(compiled.props.len(), 2);
+        assert!(!compiled.additional_properties);
+        // The FSM compile path (from_json_val) accepts the same schema and resolves
+        // the root ref to the same target (both walk the identical pointer chain).
+        assert!(JsonSchemaSpec::from_json_val(&v).is_some());
+        // `#/definitions/` prefix stays allowed.
+        let v2 = schema_val(
+            r##"{"$ref":"#/definitions/Y","definitions":{"Y":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}"##,
+        );
+        assert!(JsonSchemaSpec::validate_strict(&v2).is_ok());
+        // Chained local refs (A -> B -> flat object) within the depth cap resolve.
+        let v3 = schema_val(
+            r##"{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}"##,
+        );
+        assert!(JsonSchemaSpec::validate_strict(&v3).is_ok());
+    }
+
+    #[test]
+    fn test_validate_strict_rejects_missing_external_nested_or_cyclic_refs() {
+        // Missing local pointer under an allowed prefix → Err (explicit resolution
+        // check, not resolve_ref's silent keep-the-node fallback).
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/$defs/missing","$defs":{}}"##)).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/missing"}"##)).is_err());
+        // External / non-local pointer → Err.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"https://example.invalid/schema.json"}"##)).is_err());
+        // Local but outside $defs/definitions → Err.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/type"}"##)).is_err());
+        // Non-string $ref → Err.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":5}"##)).is_err());
+        // Target with nested structure (items / nested properties) → still Err
+        // (resolved target must stay within the flat subset).
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"object","properties":{"a":{"type":"array","items":{"type":"string"}}}}}}"##)).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string"}}}}}}}"##)).is_err());
+        // Cyclic refs → bounded Err (no hang, no stack overflow).
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}"##)).is_err());
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(r##"{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}}}"##)).is_err());
+        // Chain deeper than 8 hops → Err (D0→D1→…→D9 is 10 hops).
+        let mut deep = String::from(r##"{"$ref":"#/$defs/D0","$defs":{"##);
+        for i in 0..9 {
+            if i > 0 {
+                deep.push(',');
+            }
+            deep.push_str(&format!("\"D{i}\":{{\"$ref\":\"#/$defs/D{}\"}}", i + 1));
+        }
+        deep.push_str(r#","D9":{"type":"object","properties":{"a":{"type":"string"}}}}}"#);
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(&deep)).is_err());
+    }
+
+    // ---- Strict keyword allowlist (fail-closed on unenforced keywords) ----
+
+    #[test]
+    fn test_validate_strict_allowlists_root_keywords() {
+        // A root schema carrying $schema/description/title/default plus inert
+        // $defs/definitions containers stays accepted (compiler provably ignores them).
+        let v = schema_val(
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","description":"d","title":"t","default":{},"$defs":{"unused":5},"definitions":{"unused2":true},"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"##,
+        );
+        assert!(JsonSchemaSpec::validate_strict(&v).is_ok());
+        // A root `$ref` coexisting with $defs still resolves (semantics preserved:
+        // `$ref` is validated by the entry check, not by the allowlist).
+        let v2 = schema_val(
+            r##"{"$ref":"#/$defs/X","$defs":{"X":{"type":"object","properties":{"a":{"type":"string"}}}}}"##,
+        );
+        assert!(JsonSchemaSpec::validate_strict(&v2).is_ok());
+        // Root-level unenforced keywords → Err (previously silently ignored).
+        for kw in [
+            "pattern", "const", "format", "minimum", "maximum", "exclusiveMinimum",
+            "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems",
+            "maxItems", "uniqueItems", "oneOf", "allOf", "not", "patternProperties",
+            "dependencies", "dependentRequired", "propertyNames", "contains",
+            "unevaluatedProperties", "$id",
+        ] {
+            let s = format!(r#"{{"type":"object","properties":{{"a":{{"type":"string"}}}},"{kw}":1}}"#);
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(&s)).is_err(),
+                "root keyword '{kw}' must be rejected"
+            );
+        }
+        // `if`/`then`/`else` and `items` at root → Err as well.
+        for kw in ["if", "then", "else", "items", "prefixItems"] {
+            let s = format!(r#"{{"type":"object","properties":{{"a":{{"type":"string"}}}},"{kw}":1}}"#);
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(&s)).is_err(),
+                "root keyword '{kw}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_strict_allowlists_property_and_anyof_keywords() {
+        // Property descriptions/titles/defaults stay accepted (compiler ignores them).
+        let v = schema_val(
+            r#"{"type":"object","properties":{"a":{"type":"string","description":"d","title":"t","default":"x"},"b":{"type":"integer"}}}"#,
+        );
+        assert!(JsonSchemaSpec::validate_strict(&v).is_ok());
+        // Unenforced keywords at the property layer → Err (previously silently ignored;
+        // covers pattern/const/format/minimum plus array/combinator keywords).
+        for kw in [
+            "pattern", "const", "format", "minimum", "maxLength", "items", "oneOf", "not",
+            "allOf", "patternProperties", "dependencies", "propertyNames", "if",
+            "$ref",
+        ] {
+            let s = format!(
+                r#"{{"type":"object","properties":{{"a":{{"type":"string","{kw}":1}}}}}}"#
+            );
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(&s)).is_err(),
+                "property keyword '{kw}' must be rejected"
+            );
+        }
+        // Nested properties inside a property value → Err (flat schemas only).
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string"}}}}}"#
+        ))
+        .is_err());
+        // anyOf subschemas are allowlist-checked too: only `type` is enforced there, so
+        // any other keyword must not slip through.
+        for kw in ["pattern", "const", "format", "$ref", "minimum"] {
+            let s = format!(
+                r#"{{"type":"object","properties":{{"a":{{"anyOf":[{{"type":"string","{kw}":1}}]}}}}}}"#
+            );
+            assert!(
+                JsonSchemaSpec::validate_strict(&schema_val(&s)).is_err(),
+                "anyOf keyword '{kw}' must be rejected"
+            );
+        }
+        // Clean anyOf subschemas (type only) still compile.
+        assert!(JsonSchemaSpec::validate_strict(&schema_val(
+            r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#
+        ))
+        .is_ok());
     }
 }
