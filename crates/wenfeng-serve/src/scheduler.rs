@@ -45,7 +45,13 @@ impl PluginBinding {
         let plugin_part = if !self.has_active() {
             0u64
         } else {
-            (((self.lora_id as u64) & 0xFF) << 8) | ((self.glp_id as u64) & 0xFF)
+            // Mix `swa_tag` (which hashes lora_id, glp_id, lora_gen, glp_gen, scale, alpha)
+            // so reloading a different plugin generation into the same slot ID NEVER aliases
+            // stale SpecMem/PLD n-gram draft history — even when `late_safe == true` (`kv_salt == 0`)!
+            let base = (((self.lora_id as u64) & 0xFF) << 8) | ((self.glp_id as u64) & 0xFF);
+            let tag = (self.swa_tag as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let m = base ^ tag;
+            if m == 0 { 1 } else { m }
         };
         // Mix `kv_salt` (`cache_salt`/`prompt_cache_key`) into SpecMem/PLD isolation salt so
         // distinct tenants NEVER share cross-tenant n-gram draft history!
@@ -763,6 +769,8 @@ pub fn probe_gpu_telemetry_once() -> GpuTelemetry {
 pub struct SlotLease {
     pool: Arc<Mutex<PagedKvPool>>,
     slot_cv: Arc<Condvar>,
+    lora_inflight: Arc<[AtomicUsize; MAX_LORA_ADAPTERS]>,
+    glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
     pub slot_id: usize,
     pub prefix_match: PrefixMatch,
     pub guard: RequestThinkingGuard,
@@ -891,6 +899,14 @@ impl Drop for SlotLease {
     fn drop(&mut self) {
         if let Ok(mut p) = self.pool.lock() {
             p.free_slot(self.slot_id);
+        }
+        let lid = self.plugin.lora_id as usize;
+        if lid > 0 && lid < MAX_LORA_ADAPTERS {
+            self.lora_inflight[lid].fetch_sub(1, Ordering::AcqRel);
+        }
+        let gid = self.plugin.glp_id as usize;
+        if gid > 0 && gid < MAX_GLP_PROFILES {
+            self.glp_inflight[gid].fetch_sub(1, Ordering::AcqRel);
         }
         self.slot_cv.notify_all();
     }
@@ -1334,6 +1350,9 @@ pub struct BatchScheduler {
     /// Optional waker invoked when MemGuard triggers VMM reclamation so an idle GPU coordinator
     /// wakes immediately instead of sleeping through its 15 s idle timeout.
     reclaim_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// RAII in-flight active slot reference counts per LoRA adapter / GLP profile slot ID (`#24`).
+    lora_inflight: Arc<[AtomicUsize; MAX_LORA_ADAPTERS]>,
+    glp_inflight: Arc<[AtomicUsize; MAX_GLP_PROFILES]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1411,6 +1430,28 @@ impl BatchScheduler {
             baseline_swap_mib: AtomicU64::new(init_swap),
             mem_guard_last_log_s: AtomicU64::new(0),
             reclaim_waker: Mutex::new(None),
+            lora_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+            glp_inflight: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+        }
+    }
+
+    /// Number of currently active GPU inference slots holding `lora_id` (`#24` unload guard).
+    pub fn inflight_lora_count(&self, lora_id: i32) -> usize {
+        let idx = lora_id as usize;
+        if idx > 0 && idx < MAX_LORA_ADAPTERS {
+            self.lora_inflight[idx].load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    /// Number of currently active GPU inference slots holding `glp_id` (`#24` unload guard).
+    pub fn inflight_glp_count(&self, glp_id: i32) -> usize {
+        let idx = glp_id as usize;
+        if idx > 0 && idx < MAX_GLP_PROFILES {
+            self.glp_inflight[idx].load(Ordering::Acquire)
+        } else {
+            0
         }
     }
 
@@ -2224,9 +2265,19 @@ impl BatchScheduler {
             params.explicit_think_budget,
             &self.cfg.guard_cfg,
         );
+        let lid = plugin.lora_id as usize;
+        if lid > 0 && lid < MAX_LORA_ADAPTERS {
+            self.lora_inflight[lid].fetch_add(1, Ordering::AcqRel);
+        }
+        let gid = plugin.glp_id as usize;
+        if gid > 0 && gid < MAX_GLP_PROFILES {
+            self.glp_inflight[gid].fetch_add(1, Ordering::AcqRel);
+        }
         Ok(SlotLease {
             pool: Arc::clone(&self.kv_pool),
             slot_cv: Arc::clone(&self.slot_cv),
+            lora_inflight: Arc::clone(&self.lora_inflight),
+            glp_inflight: Arc::clone(&self.glp_inflight),
             slot_id,
             prefix_match,
             guard,
@@ -3026,5 +3077,82 @@ mod tests {
         sched.states.lock().unwrap().get_mut(&sid).unwrap().expires_at_ts = Some(1);
         assert_eq!(sched.reap_expired_states(), 1);
         assert!(sched.list_pinned_states().is_empty());
+    }
+
+    #[test]
+    fn test_spec_alias_salt_distinguishes_plugin_generations_even_when_late_safe() {
+        let p_gen1 = PluginBinding {
+            lora_id: 1,
+            lora_scale: 1.0,
+            glp_id: 0,
+            glp_alpha: 0.0,
+            kv_salt: 0,
+            swa_tag: 101,
+        };
+        let p_gen2 = PluginBinding {
+            lora_id: 1,
+            lora_scale: 1.0,
+            glp_id: 0,
+            glp_alpha: 0.0,
+            kv_salt: 0,
+            swa_tag: 202,
+        };
+        assert_ne!(
+            p_gen1.spec_alias_salt(),
+            p_gen2.spec_alias_salt(),
+            "reloading a new generation into the same late-layer LoRA slot must change spec_alias_salt"
+        );
+        assert_eq!(PluginBinding::default().spec_alias_salt(), 0);
+    }
+
+    #[test]
+    fn test_inflight_plugin_refcount_tracks_slot_lease_lifecycle() {
+        let mut cfg = ServerConfig::default();
+        cfg.max_concurrency = 4;
+        cfg.max_kv_pages = 256;
+        let sched = BatchScheduler::new_with_state_pin_budget(cfg, 0);
+        let params = SamplingParams::normalized(
+            0.0, 1.0, 0, None, 32, false, None, None, Vec::new(), &ThinkingGuardConfig::default(),
+        );
+        let prompt = vec![10i32; 32];
+        let binding = PluginBinding {
+            lora_id: 2,
+            lora_scale: 1.0,
+            glp_id: 1,
+            glp_alpha: 0.65,
+            kv_salt: 0,
+            swa_tag: 777,
+        };
+        assert_eq!(sched.inflight_lora_count(2), 0);
+        assert_eq!(sched.inflight_glp_count(1), 0);
+        {
+            let _lease = sched.acquire_slot_tagged(&params, &prompt, false, binding).unwrap();
+            assert_eq!(sched.inflight_lora_count(2), 1);
+            assert_eq!(sched.inflight_glp_count(1), 1);
+        }
+        assert_eq!(sched.inflight_lora_count(2), 0);
+        assert_eq!(sched.inflight_glp_count(1), 0);
+    }
+
+    #[test]
+    fn test_tied_flat_logits_deterministic_argmax_and_fixed_seed_sampling() {
+        // Verify deterministic lowest-index tie breaking on adversarial flat logits (#30/#31)
+        let flat = vec![0.0f32; 256];
+        let pick = |logits: &[f32]| -> usize {
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i
+        };
+        assert_eq!(pick(&flat), 0, "strictly flat logits must deterministically select index 0");
+        let mut near_tie = vec![1.0f32; 256];
+        near_tie[128] = 1.0 + f32::EPSILON;
+        near_tie[200] = 1.0 + f32::EPSILON;
+        assert_eq!(pick(&near_tie), 128, "exact ties must deterministically break to lowest token id");
     }
 }

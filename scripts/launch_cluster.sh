@@ -94,6 +94,9 @@ case "$CMD" in
     ulimit -l unlimited 2>/dev/null || true
     ulimit -n 65536 2>/dev/null || true
     verify_model_dir "$MODEL_DIR"
+    if [[ "$HTTP_HOST" != "127.0.0.1" && "$HTTP_HOST" != "localhost" && -z "${WENFENG_API_KEY:-}" && -z "${WENFENG_ADMIN_KEY:-}" ]]; then
+      echo "[WenFeng Security WARN] HTTP_HOST=$HTTP_HOST with no WENFENG_API_KEY / WENFENG_ADMIN_KEY. Set HTTP_HOST=127.0.0.1 or export WENFENG_API_KEY, WENFENG_ADMIN_KEY, and WENFENG_PLUGIN_ROOT on untrusted networks." >&2
+    fi
     echo "[WenFeng v1.15.0] Starting Rank 0 Head (model_dir=$MODEL_DIR, mode=$MODE, gid=$ROCE_GID)..."
     exec "$BIN" serve --cluster \
       --model-dir "$MODEL_DIR" \

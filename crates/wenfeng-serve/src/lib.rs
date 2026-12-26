@@ -7380,6 +7380,21 @@ fn handle_plugin_lora_unload(stream: &mut TcpStream, state: &AppState, body: &st
     let Some(target) = state.plugins.lock().unwrap().lookup_lora(&key) else {
         return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"lora adapter not found\"}");
     };
+    // #24: Gracefully wait up to 2s for active requests holding this LoRA to finish; reject with
+    // 409 Conflict if still in-flight so no running request ever silently falls back mid-generation.
+    let drain_dl = Instant::now() + Duration::from_secs(2);
+    while state.sched.inflight_lora_count(target.id) > 0 && Instant::now() < drain_dl {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let active = state.sched.inflight_lora_count(target.id);
+    if active > 0 {
+        let msg = format!(
+            "{{\"error\":\"lora '{}' has {} active in-flight request(s); retry unload once drained\"}}",
+            json_escape(&target.name),
+            active
+        );
+        return send_http(stream, "409 Conflict", "application/json", &msg);
+    }
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
         if gpu_tx.send(GpuCommand::UnloadLora { adapter_id: target.id, reply_tx }).is_err() {
@@ -7456,6 +7471,21 @@ fn handle_plugin_glp_unload(stream: &mut TcpStream, state: &AppState, body: &str
     let Some(target) = state.plugins.lock().unwrap().lookup_glp(&key) else {
         return send_http(stream, "404 Not Found", "application/json", "{\"error\":\"glp profile not found\"}");
     };
+    // #24: Gracefully wait up to 2s for active requests holding this GLP profile to finish; reject
+    // with 409 Conflict if still in-flight so no running request silently falls back mid-generation.
+    let drain_dl = Instant::now() + Duration::from_secs(2);
+    while state.sched.inflight_glp_count(target.id) > 0 && Instant::now() < drain_dl {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let active = state.sched.inflight_glp_count(target.id);
+    if active > 0 {
+        let msg = format!(
+            "{{\"error\":\"glp '{}' has {} active in-flight request(s); retry unload once drained\"}}",
+            json_escape(&target.name),
+            active
+        );
+        return send_http(stream, "409 Conflict", "application/json", &msg);
+    }
     if let Some(ref gpu_tx) = state.gpu_tx {
         let (reply_tx, reply_rx) = mpsc::channel();
         if gpu_tx.send(GpuCommand::UnloadGlp { profile_id: target.id, reply_tx }).is_err() {
@@ -7815,6 +7845,23 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
         "[WenFeng Serve] listening on http://{bind} | mode={mode_lbl} | max_concurrency={max_c} | max_http_conns={max_http_conns} | keep_alive=on | vocab={} | live_gpu={} | vision={} | dry_verify={dry}",
         state.tok.vocab_size(), state.gpu_tx.is_some(), state.has_vision
     );
+    // #25: Explicit startup warning when listening on a non-loopback interface without auth / plugin root
+    let is_loopback = bind.starts_with("127.0.0.1:")
+        || bind.starts_with("[::1]:")
+        || bind.starts_with("localhost:");
+    if !is_loopback {
+        let has_api = std::env::var("WENFENG_API_KEY").ok().filter(|s| !s.trim().is_empty()).is_some();
+        let has_adm = std::env::var("WENFENG_ADMIN_KEY").ok().filter(|s| !s.trim().is_empty()).is_some();
+        let has_root = std::env::var("WENFENG_PLUGIN_ROOT").ok().filter(|s| !s.trim().is_empty()).is_some();
+        if !has_api || !has_adm || !has_root {
+            eprintln!(
+                "[WenFeng Security WARN] Non-loopback bind ({bind}) with open defaults: WENFENG_API_KEY={} WENFENG_ADMIN_KEY={} WENFENG_PLUGIN_ROOT={}. For untrusted networks, bind 127.0.0.1 or set WENFENG_API_KEY, WENFENG_ADMIN_KEY, and WENFENG_PLUGIN_ROOT.",
+                if has_api { "set" } else { "UNSET" },
+                if has_adm { "set" } else { "UNSET" },
+                if has_root { "set" } else { "UNSET" },
+            );
+        }
+    }
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             eprintln!("[WenFeng Serve] Shutdown signal received; stopping new accepts and draining active HTTP connections (up to 15s)...");
