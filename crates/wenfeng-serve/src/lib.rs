@@ -67,13 +67,54 @@ fn http_max_body_bytes() -> usize {
     })
 }
 
+/// TCP half-close (peer FIN) must not be treated as death by itself.
+/// A client that shuts down its write side but keeps reading the response is legal HTTP/1.1;
+/// only a peer whose write side is gone (no POLLOUT, or POLLERR/POLLHUP/POLLNVAL) counts as
+/// dead here. Fully-gone peers that never RST are still caught promptly by the first response
+/// write failing (EPIPE), which the SSE/token paths already abort on.
+/// Minimal poll(2) FFI — this crate is deliberately dependency-free (offline builds).
+#[cfg(unix)]
+fn peer_write_side_open(stream: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    }
+    const POLLOUT: i16 = 0x004;
+    const POLLERR: i16 = 0x008;
+    const POLLHUP: i16 = 0x010;
+    const POLLNVAL: i16 = 0x020;
+    let mut pfd = PollFd {
+        fd: stream.as_raw_fd(),
+        events: POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid local struct living for the whole call; poll() only reads
+    // fd/events and writes revents. Timeout 0 = non-blocking probe.
+    let r = unsafe { poll(&mut pfd, 1, 0) };
+    r > 0 && (pfd.revents & POLLOUT != 0) && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL) == 0)
+}
+
+#[cfg(not(unix))]
+fn peer_write_side_open(_stream: &TcpStream) -> bool {
+    false
+}
+
 /// Non-blocking TCP peer liveness probe used during non-streaming generation so disconnected
 /// clients cancel GPU work promptly instead of burning full prefill + decode compute.
 fn peer_socket_alive(stream: &TcpStream) -> bool {
     let _ = stream.set_nonblocking(true);
     let mut probe = [0u8; 1];
     let alive = match stream.peek(&mut probe) {
-        Ok(0) => false, // peer closed (TCP FIN)
+        // FIN received — half-close may still be readable; only declare dead when
+        // the write side is gone too (was: `Ok(0) => false`, which aborted clients that
+        // shut down the write side but kept reading the response).
+        Ok(0) => peer_write_side_open(stream),
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => true,
         Err(_) => false, // RST / EPIPE / ECONNRESET

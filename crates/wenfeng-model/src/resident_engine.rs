@@ -2849,7 +2849,9 @@ impl ResidentClusterEngine {
                 freed_mib += vmm_rc;
             }
             if tight {
-                freed_mib += self.tiered_kv.clear_l2_ram() as i32;
+                // saturating conversion instead of truncating `as i32`
+                // (clear_l2_ram now reports ceil-MiB; either way never wrap negative).
+                freed_mib += self.tiered_kv.clear_l2_ram().try_into().unwrap_or(i32::MAX);
                 let sc_rc = unsafe { wenfeng_kernels::nr_engine_trim_scratch(self.gpu) };
                 if sc_rc > 0 {
                     freed_mib += sc_rc;

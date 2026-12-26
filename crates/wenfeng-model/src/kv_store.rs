@@ -509,7 +509,9 @@ impl TieredKvStore {
         self.l2_pages.resize_with(self.l2_capacity_pages, Vec::new);
         self.l2_free = (0..self.l2_capacity_pages).rev().collect();
         self.stats.l2_entries = 0;
-        freed_bytes / (1024 * 1024)
+        // round up instead of truncating so reclaimed bytes
+        // below a whole MiB are not silently reported as 0 MiB.
+        freed_bytes.div_ceil(1024 * 1024)
     }
 
     fn pick_victim(&self, tier: KvTier) -> Option<PrefixHash128> {
@@ -865,5 +867,39 @@ mod tests {
         let (_, seq, got) = store.get(k2).expect("get after clear_l2_ram");
         assert_eq!(seq, 256);
         assert_eq!(got, payload);
+    }
+
+    // clear_l2_ram must keep telemetry stats in sync and
+    // not truncate the reclaimed-MiB report (div_ceil, not floor).
+    #[test]
+    fn test_clear_l2_ram_updates_stats_and_reports_mib() {
+        let dir = std::env::temp_dir().join(format!("wenfeng_kv_clear_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // L2 = 2 pages (2 MiB), L3 = 4 pages; two entries each take one L2 page.
+        let mut store = TieredKvStore::new(0, 4, 2, Some(&dir), 4);
+        let k1 = PrefixHash128::from_tokens(&[1, 2, 3, 4]);
+        let k2 = PrefixHash128::from_tokens(&[5, 6, 7, 8]);
+        let k3 = PrefixHash128::from_tokens(&[9, 10, 11, 12]);
+        store.put(k1, 1024, &[0xA1u8; 600_000]).unwrap();
+        store.put(k2, 2048, &[0xB2u8; 700_000]).unwrap();
+        let st = store.telemetry();
+        assert_eq!(st.l2_entries, 2);
+        assert_eq!(st.l2_used_pages, 2);
+
+        let freed_mib = store.clear_l2_ram();
+        assert_eq!(freed_mib, 2, "two allocated 1 MiB slabs must report 2 MiB");
+        let st = store.telemetry();
+        assert_eq!(st.l2_entries, 0, "stats.l2_entries must not go stale after clear");
+        assert_eq!(st.l2_used_pages, 0);
+
+        // Store must remain fully usable after the reclaim (pages re-registered).
+        store.put(k3, 4096, &[0xC3u8; 800_000]).unwrap();
+        let st = store.telemetry();
+        assert_eq!(st.l2_entries, 1);
+        let (tier, _seq, got) = store.get(k3).expect("post-clear put must roundtrip");
+        assert_eq!(tier, KvTier::L2RamSlab);
+        assert_eq!(got.len(), 800_000);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
