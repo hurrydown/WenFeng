@@ -128,6 +128,27 @@ struct SpecMem {
     save_in_flight: Arc<AtomicBool>,
 }
 
+/// dispatch the offloaded SpecMem
+/// persistence thread with an injectable spawner. On spawn failure (e.g. OS thread
+/// limit reached) the in-flight flag MUST be released — otherwise `save_in_flight`
+/// stays pinned true and every future save short-circuits on the `swap(true)` guard
+/// in `save_if_dirty`, silently disabling SpecMem persistence for the process
+/// lifetime. The spawned body owns the release on its normal-completion and
+/// caught-panic paths, so exactly one dispatch path releases the flag (no double
+/// release: the spawn-error branch only runs when the body never started).
+fn dispatch_specmem_save<F, S>(flag: Arc<AtomicBool>, body: F, spawn: S)
+where
+    F: FnOnce() + Send + 'static,
+    // Explicit io::Result<JoinHandle<()>> instead of the `thread::Result` alias:
+    // on the pinned toolchain (1.100.1) the alias resolves unexpectedly here.
+    S: FnOnce(F) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    if let Err(e) = spawn(body) {
+        eprintln!("[WenFeng SpecMem] specmem-save thread spawn failed: {e}; released save_in_flight so future saves are not permanently blocked");
+        flag.store(false, Ordering::Release);
+    }
+}
+
 impl SpecMem {
     fn load_default(model_dir: &str) -> Self {
         let enabled = std::env::var("WENFENG_SPEC_MEM").as_deref() != Ok("0");
@@ -245,29 +266,48 @@ impl SpecMem {
             return;
         }
         let flag = Arc::clone(&self.save_in_flight);
-        let _ = thread::Builder::new().name("wenfeng-specmem-save".into()).spawn(move || {
-            const REC: usize = 16 + SPECMEM_TOKS * 4;
-            let mut buf = Vec::with_capacity(12 + entries.len() * REC);
-            buf.extend_from_slice(b"WFSPMEM2");
-            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-            for (ord, e) in entries {
-                buf.push(ord);
-                buf.push(e.len);
-                buf.push(e.hits);
-                buf.push(e.attempts);
-                buf.push(e.accepts);
-                buf.extend_from_slice(&[0u8; 3]);
-                buf.extend_from_slice(&e.key.to_le_bytes());
-                for &t in &e.toks {
-                    buf.extend_from_slice(&t.to_le_bytes());
+        // handle spawn failure — `let _ =` used to
+        // swallow the Err and leave save_in_flight pinned true forever (every later
+        // save short-circuits on the swap(true) guard, silently disabling SpecMem
+        // persistence). The spawned closure remains the sole owner of the release on
+        // its normal-completion and caught-panic paths, so exactly one path releases
+        // the flag per dispatch (no double release).
+        dispatch_specmem_save(
+            Arc::clone(&flag),
+            move || {
+                // catch panics so a corrupt entry can neither kill the process
+                // (release profile is panic="unwind", but a stuck save_in_flight would silently
+                // disable all future SpecMem saves) nor leave save_in_flight pinned true.
+                let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                const REC: usize = 16 + SPECMEM_TOKS * 4;
+                let mut buf = Vec::with_capacity(12 + entries.len() * REC);
+                buf.extend_from_slice(b"WFSPMEM2");
+                buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                for (ord, e) in entries {
+                    buf.push(ord);
+                    buf.push(e.len);
+                    buf.push(e.hits);
+                    buf.push(e.attempts);
+                    buf.push(e.accepts);
+                    buf.extend_from_slice(&[0u8; 3]);
+                    buf.extend_from_slice(&e.key.to_le_bytes());
+                    for &t in &e.toks {
+                        buf.extend_from_slice(&t.to_le_bytes());
+                    }
                 }
-            }
-            let tmp = format!("{path}.tmp");
-            if std::fs::write(&tmp, &buf).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-            flag.store(false, Ordering::Release);
-        });
+                let tmp = format!("{path}.tmp");
+                if std::fs::write(&tmp, &buf).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+                flag.store(false, Ordering::Release);
+                }));
+                if __r.is_err() {
+                    eprintln!("[WenFeng SpecMem] RECOVERED panic in specmem-save thread; cache save skipped (save_in_flight released)");
+                    flag.store(false, Ordering::Release);
+                }
+            },
+            |body| thread::Builder::new().name("wenfeng-specmem-save".into()).spawn(body),
+        );
     }
 
     #[inline]
@@ -5797,6 +5837,51 @@ mod pld_tests {
         reconcile_live_donor_waiters(&mut active, now, 4096, Duration::from_secs(90));
         assert_eq!(active[1].donor_leader_slot, None);
         assert!(!active[1].reattach_checked);
+    }
+}
+
+#[cfg(test)]
+mod specmem_save_tests {
+    use super::dispatch_specmem_save;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// a failed thread spawn must release the
+    /// in-flight flag, otherwise `save_if_dirty` would block all future saves.
+    #[test]
+    fn specmem_save_spawn_failure_releases_in_flight_flag() {
+        let flag = Arc::new(AtomicBool::new(true)); // simulate swap(true) already taken
+        dispatch_specmem_save(
+            Arc::clone(&flag),
+            || panic!("body must never run when spawn fails"),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "injected spawn failure")),
+        );
+        assert!(!flag.load(Ordering::Acquire), "spawn failure must release save_in_flight");
+    }
+
+    /// Sanity: with a real spawn the body runs and releases the flag exactly once
+    /// (the spawn-success path must NOT double-release from the error branch).
+    #[test]
+    fn specmem_save_spawn_success_runs_body_and_releases_once() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let releases = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::clone(&flag);
+        let r2 = Arc::clone(&releases);
+        dispatch_specmem_save(
+            Arc::clone(&flag),
+            move || {
+                f2.store(false, Ordering::Release);
+                r2.store(true, Ordering::Release);
+            },
+            |body| std::thread::Builder::new().name("specmem-save-test".into()).spawn(body),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!flag.load(Ordering::Acquire), "spawned body must release save_in_flight");
+        assert!(releases.load(Ordering::Acquire), "spawned body must have run");
     }
 }
 
