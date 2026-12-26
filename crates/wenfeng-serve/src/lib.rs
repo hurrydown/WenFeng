@@ -6766,6 +6766,49 @@ fn handle_cache_pins_list(stream: &mut TcpStream, state: &AppState) -> std::io::
     send_http(stream, "200 OK", "application/json", &resp)
 }
 
+/// Fail-closed `json_schema` resolution for one fanout branch's
+/// `response_format` — the same strict validator (`validate_strict`) already used
+/// by the chat and responses entry points. Pure and unit-testable: the fanout
+/// handler itself needs a live `TcpStream`/`AppState`, so the schema decision
+/// (and its whole accept/reject matrix) lives here.
+///
+/// - `Ok(None)` — not a `json_schema` directive (e.g. `json_object`): no schema,
+///   generic strict JSON grammar, behaviour unchanged.
+/// - `Ok(Some(spec))` — schema passed the strict flat-subset validation
+///   (incl. local `$ref`/`$defs` and the keyword allowlists).
+/// - `Err(reason)` — fail-closed rejection: missing schema, `null`/scalar schema,
+///   or any keyword outside the strict allowlist. The old code path used
+///   `from_json_val`, which silently ignored unenforced keywords and degraded to
+///   the generic JSON grammar with no signal (fail-open).
+fn resolve_fanout_json_schema(
+    rf: &JsonVal,
+) -> Result<Option<crate::grammar::JsonSchemaSpec>, String> {
+    let rft = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if rft != "json_schema" {
+        return Ok(None);
+    }
+    // Fanout precedence (unchanged): `json_schema.schema` first, top-level
+    // `schema` as fallback — same order `validate_sampling_request` validates.
+    let sv = rf
+        .get("json_schema")
+        .and_then(|js| js.get("schema"))
+        .or_else(|| rf.get("schema"));
+    let Some(sv) = sv else {
+        return Err(
+            "Missing json_schema: response_format type 'json_schema' requires a schema object; rejecting rather than silently degrading to the generic JSON grammar."
+                .into(),
+        );
+    };
+    crate::grammar::JsonSchemaSpec::validate_strict(sv)
+        .map_err(|reason| {
+            format!(
+                "Unsupported json_schema: {}. The strict constraint engine supports flat object schemas with 1-64 properties, per-property type and all-string enum; nested constraints, $ref and non-string enums are rejected rather than silently ignored.",
+                reason
+            )
+        })
+        .map(Some)
+}
+
 /// `POST /v1/state/fanout` (and `/v1/swarm/fanout`) — Prefill Once, CoW Fork N, Decode Parallel!
 /// Automatically applies waterline-aware wave batching so large N-way fanouts never 429/OOM.
 fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
@@ -6951,13 +6994,32 @@ fn handle_state_fanout(stream: &mut TcpStream, state: &AppState, body: &str) -> 
                 } else if rft == "json_object" || rft == "json_schema" {
                     params.json_strict = true;
                     if rft == "json_schema" {
-                        if let Some(sv) = rf
-                            .get("json_schema")
-                            .and_then(|js| js.get("schema"))
-                            .or_else(|| rf.get("schema"))
-                        {
-                            if let Some(compiled) = crate::grammar::JsonSchemaSpec::from_json_val(sv) {
+                        // Fail-closed — same strict validator as the
+                        // chat/responses entry points; missing/null/scalar schema or
+                        // any unenforced keyword is a 400 instead of silently
+                        // degrading to the generic JSON grammar. (Schema presence
+                        // and object-ness were already rejected earlier by
+                        // `validate_sampling_request`; this closes the remaining
+                        // `from_json_val` silent-ignore gap and activates the
+                        // `$ref`/keyword-allowlist semantics at this third entry.)
+                        match resolve_fanout_json_schema(rf) {
+                            Ok(Some(compiled)) => {
                                 params.json_schema = Some(Arc::new(compiled));
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                // Release the temporary pinned shared snapshot like
+                                // every other early-return path in this loop.
+                                if temp_state_created {
+                                    if let Some(ref sid) = shared_state_id {
+                                        let _ = state.sched.unload_state(sid);
+                                    }
+                                }
+                                let err_body = format!(
+                                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"param\":\"response_format\",\"code\":\"invalid_json_schema\"}}}}",
+                                    json_escape(&reason)
+                                );
+                                return send_http(stream, "400 Bad Request", "application/json", &err_body);
                             }
                         }
                     }
@@ -8094,6 +8156,62 @@ mod tests {
             r#"{"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}}}"#,
         ).unwrap();
         assert!(validate_sampling_request(&ok, false).is_ok());
+    }
+
+    // ---- Fanout `json_schema` fail-closed via the strict validator ----
+
+    #[test]
+    fn test_resolve_fanout_json_schema_fail_closed() {
+        let p = |s: &str| crate::json::parse_json(s).unwrap();
+        // Non-json_schema directive: unchanged — no schema, generic strict JSON.
+        assert!(resolve_fanout_json_schema(&p(r#"{"type":"json_object"}"#))
+            .unwrap()
+            .is_none());
+        // Missing schema → fail-closed Err (never silently degrades).
+        let e = resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","json_schema":{"name":"s"}}"#,
+        ))
+        .unwrap_err();
+        assert!(e.starts_with("Missing json_schema"), "{e}");
+        // `schema:null` / scalar schema → Err (validate_strict non-object check).
+        assert!(resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","json_schema":{"schema":null}}"#
+        ))
+        .is_err());
+        assert!(resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","schema":"nope"}"#
+        ))
+        .is_err());
+        // Allowlist: unenforced keyword (`pattern`) → Err naming the keyword.
+        let e = resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"a":{"type":"string","pattern":"^x"}},"required":["a"]}}}"#,
+        ))
+        .unwrap_err();
+        assert!(e.contains("'pattern' is not supported"), "{e}");
+        // Supported flat schema → Ok(Some) with the strict engine active;
+        // top-level `schema` fallback (fanout precedence) accepted identically.
+        assert!(resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"a":{"type":"string"},"n":{"type":"integer"}},"required":["a"]}}}"#
+        ))
+        .unwrap()
+        .is_some());
+        assert!(resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}"#
+        ))
+        .unwrap()
+        .is_some());
+        // Root `$ref` into a local `$defs` subtree stays accepted (target is
+        // strictly validated, not just dereferenced).
+        assert!(resolve_fanout_json_schema(&p(
+            r##"{"type":"json_schema","json_schema":{"schema":{"$ref":"#/$defs/S","$defs":{"S":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}}}}}"##
+        ))
+        .unwrap()
+        .is_some());
+        // External/unresolvable `$ref` → Err.
+        assert!(resolve_fanout_json_schema(&p(
+            r#"{"type":"json_schema","json_schema":{"schema":{"$ref":"https://example.com/s.json"}}}"#
+        ))
+        .is_err());
     }
 
     // ---- Responses `text.format` fail-closed matrix (issue #19) ----
