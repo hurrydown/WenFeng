@@ -3223,6 +3223,20 @@ impl ResidentClusterEngine {
         Ok((lps, next_tok, next_tok_lp))
     }
 
+    /// Number of worker ranks (1..=3) whose
+    /// rendezvous TCP connection to this rank is still alive. Meaningful on rank 0 (head),
+    /// which holds one fd per worker; used to keep `/health` honest when ranks die
+    /// (silent zombie head fix).
+    pub fn cluster_workers_alive(&self) -> usize {
+        let mut n = 0;
+        for r in 1..=3 {
+            if self.ring.peer_alive(r) == 1 {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Runs the zero-CPU-waste worker loop on Ranks 1, 2, 3 until Rank 0 sends `CMD_OP_SHUTDOWN`.
     pub fn run_worker_loop(&mut self) -> Result<(), String> {
         let pinned = wenfeng_fabric::pin_fast_cpu(-1);

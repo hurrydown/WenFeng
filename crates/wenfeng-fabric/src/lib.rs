@@ -200,6 +200,7 @@ extern "C" {
     fn wenfeng_pin_fast_cpu(core_id: i32) -> i32;
     fn wenfeng_ring4_allreduce_f32(handle: *mut std::ffi::c_void, buf: *mut f32, n_floats: usize) -> i32;
     fn wenfeng_ring4_bcast_cmd(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
+    fn wenfeng_ring4_peer_alive(handle: *mut std::ffi::c_void, rank: i32) -> i32;
     fn wenfeng_ring4_bcast_bytes(handle: *mut std::ffi::c_void, buf: *mut u8, nbytes: usize) -> i32;
     fn wenfeng_ring4_scatter_bytes(
         handle: *mut std::ffi::c_void,
@@ -379,6 +380,21 @@ impl Ring4Session {
         unsafe { wenfeng_ring4_data_bytes(self.handle) }
         #[cfg(not(target_os = "linux"))]
         0
+    }
+
+    /// Non-blocking liveness of a peer rank's
+    /// rendezvous TCP fd. 1 = alive, 0 = closed/errored, -1 = invalid rank/handle. Meaningful
+    /// on the head (rank 0), which holds one fd per worker; other ranks hold only the head fd.
+    pub fn peer_alive(&self, rank: i32) -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { wenfeng_ring4_peer_alive(self.handle, rank) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = rank;
+            1
+        }
     }
 
     pub fn allreduce_inplace_f32(&mut self, n_floats: usize) -> Result<(), i32> {

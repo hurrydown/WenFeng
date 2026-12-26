@@ -2840,6 +2840,36 @@ where
     )
 }
 
+/// Pure decision for `/health` status. A live-GPU
+/// head with dead worker ranks must NOT report 200 (silent zombie head: all ranks dead but
+/// /health 200). Non-cluster (dry-run/scheduler-only) mode has no ranks to check,
+/// so it stays 200.
+fn health_status(live_gpu: bool, workers_alive: usize) -> (&'static str, &'static str) {
+    if live_gpu && workers_alive < 3 {
+        ("503 Service Unavailable", "degraded")
+    } else {
+        ("200 OK", "ok")
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::health_status;
+
+    // /health must not report 200 while a
+    // live-GPU head has dead worker ranks.
+    #[test]
+    fn test_health_status_degrades_when_workers_dead() {
+        assert_eq!(health_status(true, 3).0, "200 OK");
+        assert_eq!(health_status(true, 2).0, "503 Service Unavailable");
+        assert_eq!(health_status(true, 0).0, "503 Service Unavailable");
+        // Non-cluster (dry-run/scheduler-only) mode has no ranks to check: stays 200.
+        assert_eq!(health_status(false, 0).0, "200 OK");
+        assert_eq!(health_status(true, 3).1, "ok");
+        assert_eq!(health_status(true, 0).1, "degraded");
+    }
+}
+
 fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
     let (avail_mib, swap_mib) = BatchScheduler::host_mem_mib();
     let (active, used_p, free_p, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves) = {
@@ -2865,14 +2895,18 @@ fn handle_health(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()
         Some(c) => format!("{c}"),
         None => "null".to_string(),
     };
+    // Report worker-rank liveness; 503 when a
+    // live-GPU head has dead ranks.
+    let workers_alive = m.cluster_workers_alive.load(Ordering::Relaxed);
+    let (status_line, status_word) = health_status(live_gpu, workers_alive);
     let body = format!(
-        "{{\"status\":\"ok\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
-        live_gpu, json_escape(&gt.gpu_name), temp_json, clk_json,
+        "{{\"status\":\"{status_word}\",\"engine\":\"WenFeng\",\"live_gpu\":{},\"workers_alive\":{},\"gpu_name\":\"{}\",\"gpu_temp_c\":{},\"gpu_clock_mhz\":{},\"vision\":{},\"mode\":\"{}\",\"max_concurrency\":{},\"active_slots\":{},\"waiting_requests\":{},\"kv_pages_used\":{},\"kv_pages_free\":{},\"kv_pool_used_pages\":{},\"kv_pool_total_pages\":{},\"prefix_cached_blocks\":{},\"prefix_hits\":{},\"swa_bridge_hits\":{},\"prefix_tokens_saved\":{},\"radix_leaves\":{},\"watchdog_tripped\":{},\"watchdog_total_trips\":{},\"mem_available_mib\":{},\"swap_used_mib\":{},\"vocab_size\":{}}}",
+        live_gpu, workers_alive, json_escape(&gt.gpu_name), temp_json, clk_json,
         state.has_vision, state.sched.cfg.mode.label(), state.sched.cfg.max_concurrency,
         active, waiting, used_p, free_p, used_p, total_pages, cached_blks, p_hits, bridge_hits, p_saved, radix_leaves,
         wd_tripped, wd_trips, avail_mib, swap_mib, state.tok.vocab_size()
     );
-    send_http(stream, "200 OK", "application/json", &body)
+    send_http(stream, status_line, "application/json", &body)
 }
 
 fn handle_metrics(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
@@ -7527,7 +7561,13 @@ fn dispatch_http_request(
         );
     }
     match (method, path) {
-        ("HEAD", "/health") | ("HEAD", "/v1/models") => send_http_head_only(write_stream, "200 OK", "application/json"),
+        ("HEAD", "/health") => {
+            // HEAD must agree with GET on liveness degradation.
+            let workers_alive = state.sched.metrics.cluster_workers_alive.load(Ordering::Relaxed);
+            let (status_line, _) = health_status(state.gpu_tx.is_some(), workers_alive);
+            send_http_head_only(write_stream, status_line, "application/json")
+        }
+        ("HEAD", "/v1/models") => send_http_head_only(write_stream, "200 OK", "application/json"),
         ("HEAD", "/metrics") => send_http_head_only(write_stream, "200 OK", "text/plain; version=0.0.4"),
         ("GET", "/health") => handle_health(write_stream, state),
         ("GET", "/metrics") => handle_metrics(write_stream, state),

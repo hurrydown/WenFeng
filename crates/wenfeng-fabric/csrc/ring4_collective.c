@@ -2492,6 +2492,35 @@ size_t wenfeng_ring4_data_bytes(void* handle) {
     return h ? LIVE_DATA_BYTES : 0;
 }
 
+/* Non-blocking liveness probe of a peer's
+ * rendezvous TCP fd. Returns 1 if the peer connection looks alive, 0 if closed/errored,
+ * -1 if invalid. Used by the head's coordinator to keep /health honest when worker ranks
+ * die (previously /health returned 200 even with all ranks dead — silent zombie head).
+ * MSG_PEEK never consumes bytes, so this is safe on the control-plane fds; the peers fd
+ * stays valid for the full session lifetime (closed only in session teardown). */
+int wenfeng_ring4_peer_alive(void* handle, int rank) {
+    WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
+    if (!h || rank < 1 || rank > 3) return -1;
+    int fd = h->peer_fds[rank];
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = 0;
+    pfd.revents = 0;
+    /* poll() == 0 means "no events" — the NORMAL state of a healthy idle connection.
+     * Only a poll() error or POLLERR/POLLHUP/POLLNVAL revents indicate a dead peer.
+     * (poll()==0 must NOT be treated as dead: that produced false 503s on
+     * healthy idle clusters during cold start.) */
+    int prc = poll(&pfd, 1, 0);
+    if (prc < 0) return 0;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
+    uint8_t probe = 0;
+    ssize_t r = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return 0; /* peer closed the connection */
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 0;
+    return 1;
+}
+
 int wenfeng_ring4_allreduce_inplace_f32(void* handle, size_t n_floats) {
     WenfengRing4Handle* h = (WenfengRing4Handle*)handle;
     int gate = ring4_sync_gate(h);

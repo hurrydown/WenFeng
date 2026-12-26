@@ -1812,8 +1812,20 @@ pub fn spawn_gpu_coordinator(
                 .clamp(10, 600),
         );
         let mut pending_vmm_reclaim = false;
+        // Track worker-rank liveness so /health stops
+        // reporting 200 when ranks are all dead (silent zombie head). The idle loop wakes at least
+        // every 15 s via recv_timeout; the 2 s gate keeps the check fresh while busy.
+        let mut last_peer_check = Instant::now() - Duration::from_secs(5);
         loop {
             wd_hb_ms.store(now_epoch_ms(), Ordering::Release);
+            if last_peer_check.elapsed() >= Duration::from_secs(2) {
+                last_peer_check = Instant::now();
+                let alive = engine.cluster_workers_alive();
+                let prev = metrics.cluster_workers_alive.swap(alive, Ordering::Relaxed);
+                if prev != alive {
+                    eprintln!("[WenFeng GPU] cluster worker liveness changed: {prev} -> {alive}/3 ranks alive");
+                }
+            }
             // 0. Drain any commands deferred during an SP4 layer-boundary interleave (prevents re-entrancy!)
             while let Some(cmd) = deferred_cmds.pop_front() {
                 if let GpuCommand::GracefulShutdown(ack) = cmd {

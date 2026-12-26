@@ -651,6 +651,11 @@ pub struct ServerMetrics {
     pub watchdog_total_trips: AtomicU64,
     pub active_prefills: AtomicUsize,
     pub mem_reclaim_requested: AtomicBool,
+    /// Live worker-rank count (0..=3) as
+    /// observed by the head GPU coordinator. Defaults to 3 (optimistic) until the
+    /// coordinator's first 2 s check, so /health cannot report a false 503 during the
+    /// first seconds after boot; `/health` uses it to stop reporting 200 when ranks die.
+    pub cluster_workers_alive: AtomicUsize,
 }
 
 impl Default for ServerMetrics {
@@ -668,6 +673,7 @@ impl Default for ServerMetrics {
             watchdog_total_trips: AtomicU64::new(0),
             active_prefills: AtomicUsize::new(0),
             mem_reclaim_requested: AtomicBool::new(false),
+            cluster_workers_alive: AtomicUsize::new(3),
         }
     }
 }
