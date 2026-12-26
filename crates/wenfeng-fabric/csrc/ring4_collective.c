@@ -809,8 +809,14 @@ static void vec_add4_bf16_canon(
     for (; i < n; ++i) d[i] = bf16_add4_canon_rn(p0[i], p1[i], p2[i], p3[i]);
 }
 
-/* Lightweight 12-thread spin-assisted reduce pool (keeps 20-core Grace CPU hot between W2 bands!) */
-#define RED_WORKERS 11
+/* Lightweight 9-thread spin-assisted reduce pool (1 caller + 8 workers; keeps the 20-core Grace
+ * CPU hot between W2 bands). Previously 11 workers whose core list duplicated core 1 (two
+ * spinners starving one core) and reused IRQ-hostile cores 0 (system) and 5 (NIC completion IRQ); with
+ * only 8 cleanly disjoint cores left (GB10 reserves 8/9 for RDMA+hot-loop, 12..19 for Engram),
+ * the pool shrinks to a fully disjoint mapping. Per-element reduction math is unchanged (each
+ * output element is still the same fixed-order sum of the 4 rank partials; only the range
+ * partitioning across threads changes), so results stay bit-identical. */
+#define RED_WORKERS 8
 typedef struct {
     pthread_t th[RED_WORKERS];
     int started;
@@ -862,10 +868,11 @@ static void* reduce_worker_main(void* arg) {
     int tid = (int)(intptr_t)arg;
 #ifdef __linux__
     /* Disjoint cores from hot loop (core 9), async RDMA worker (core 8),
-     * Engram io_uring workers (cores 12..18), and PersistentEngramWorker (core 19)! */
-    static const int kRedCores[11] = {1, 2, 3, 4, 6, 7, 10, 11, 5, 0, 1};
+     * Engram io_uring workers (cores 12..18), PersistentEngramWorker (core 19),
+     * and IRQ-hostile cores 0 (system) / 5 (NIC completion IRQ). */
+    static const int kRedCores[8] = {1, 2, 3, 4, 6, 7, 10, 11};
     long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
-    int c = (tid >= 1 && tid <= 11) ? kRedCores[tid - 1] : 1;
+    int c = (tid >= 1 && tid <= 8) ? kRedCores[tid - 1] : 1;
     if (nprocs > c) {
         cpu_set_t set;
         CPU_ZERO(&set);
@@ -2777,7 +2784,12 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
                                     CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) { ring4_latch_fault(h, -2); return -2; }
             if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) { ring4_latch_fault(h, -2); return -2; }
             if ((ep & 31ULL) == 0ULL) {
-                /* Active in-flight ring credit ACK: bound at 120s so a dead rank 1/2 cannot hang rank 0. */
+                /* Active in-flight ring credit ACK: bound at 120s so a dead rank 1/2 cannot hang rank 0.
+                 * Additional idle-fault detection layer: the head also emits a CMD_OP_NOP
+                 * keepalive on every ~15 s idle wake (Rust side), so on a healthy idle cluster
+                 * this bounded wait is never reached; when the ring is silently broken the
+                 * keepalive-driven ACK misses fail rank 0 fast instead of waiting for the
+                 * next request. */
                 if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[3], 120000000.0) != 0) { ring4_latch_fault(h, -2); return -2; }
             }
         } else if (h->rank == 1) {

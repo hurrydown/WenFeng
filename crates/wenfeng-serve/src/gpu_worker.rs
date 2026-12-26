@@ -1894,6 +1894,19 @@ pub fn spawn_gpu_coordinator(
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Additional idle-fault detection layer: the head was silent
+                        // while idle. Upstream already keeps idle worker cmd-waits
+                        // unbounded (wait_flag_cmd_idle timeout_us=0) with transport-level TCP
+                        // keepalive/poll probing on peer fds, so a healthy idle cluster is safe;
+                        // this 16-byte NOP keepalive (~15 s cadence, strictly below the 120 s
+                        // bounded active-command ACK wait) additionally provides RDMA-level idle
+                        // fault detection — a silently broken ring becomes a prompt head-side
+                        // error (fatal-classified fail-fast) instead of surfacing only on the
+                        // next real request.
+                        if let Err(e) = engine.idle_keepalive_head() {
+                            eprintln!("[WenFeng GPU] idle keepalive error: {e}");
+                            exit_if_fatal_cluster_err("idle_keepalive", &e);
+                        }
                         if !idle_reclaimed {
                             let mlp = kv_pool.lock().ok().and_then(|mut p| {
                                 let _ = p.evict_high_tail_unpinned(64);

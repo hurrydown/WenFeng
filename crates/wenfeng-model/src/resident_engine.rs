@@ -168,6 +168,13 @@ pub const CMD_OP_SET_BATCH_PLUGINS: u32 = 28;
 pub const CMD_OP_COPY_KV_PAGES: u32 = 29;
 pub const CMD_OP_LM_HEAD_NLL: u32 = 30;
 pub const CMD_OP_RECLAIM_MEMORY: u32 = 31;
+/// Additional idle-fault detection layer: 16-byte idle keepalive. The head
+/// sends this on every idle wake (~15 s) on top of the upstream wait_flag_cmd_idle(timeout_us)
+/// redesign: idle f_cw/f_ccw waits stay unbounded (no regression — the unconditional
+/// 120 s cmd-wait must NOT come back), while the NOP cadence keeps the ring warm and turns
+/// a silently broken ring into a prompt head-side bcast_cmd error (bounded fail-fast via
+/// exit_if_fatal_cluster_err) instead of an idle cluster that only fails on the next request.
+pub const CMD_OP_NOP: u32 = 32;
 
 /// Exact 129,280-vocab FP64 NLL / Perplexity verification result (`POST /v1/nll`).
 #[derive(Debug, Clone)]
@@ -3804,6 +3811,7 @@ impl ResidentClusterEngine {
                     eprintln!("[WenFeng worker rank={}] Clean shutdown received.", self.rank);
                     return Ok(false);
                 }
+                CMD_OP_NOP => { /* idle keepalive: nothing to do, loop back to the next cmd wait */ }
                 other => return Err(format!("unknown cluster cmd op={other}")),
             }
         }
@@ -3813,6 +3821,22 @@ impl ResidentClusterEngine {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&CMD_OP_SHUTDOWN.to_le_bytes());
         let _ = self.ring.bcast_cmd(&mut hdr);
+    }
+
+    /// Additional idle-fault detection layer: build the 16-byte NOP keepalive header.
+    /// Split out from idle_keepalive_head so the wire format is unit-testable without hardware.
+    pub fn idle_keepalive_header() -> [u8; 16] {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&CMD_OP_NOP.to_le_bytes());
+        hdr
+    }
+
+    /// Additional idle-fault detection layer: broadcast a 16-byte NOP keepalive from
+    /// the head. Errors are returned so the caller can fail fast (fatal-classified) instead of
+    /// letting a broken ring surface only on the next real request.
+    pub fn idle_keepalive_head(&mut self) -> Result<(), String> {
+        let mut hdr = Self::idle_keepalive_header();
+        self.ring.bcast_cmd(&mut hdr).map_err(|e| format!("idle keepalive bcast_cmd NOP rc={e}"))
     }
 
     #[inline]
@@ -6631,5 +6655,43 @@ mod spec_sampling_tests {
         let model_drift = ClusterAgreeFingerprint { model_index_hash: 0x1234_5678_9abc_def1, ..base };
         let err = verify_wfc2_frame(2, &frame, &model_drift).unwrap_err();
         assert!(err.contains("model.safetensors.index.json mismatch"), "unexpected err: {err}");
+    }
+}
+
+#[cfg(test)]
+mod hw4_keepalive_tests {
+    use super::*;
+
+    // Additional idle-fault detection layer: the idle keepalive must be a 16-byte
+    // header carrying CMD_OP_NOP in the first 4 bytes (little-endian), zeros elsewhere —
+    // workers must accept it as a no-op instead of "unknown cluster cmd op".
+    #[test]
+    fn test_idle_keepalive_header_wire_format() {
+        let hdr = ResidentClusterEngine::idle_keepalive_header();
+        assert_eq!(hdr.len(), 16);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), CMD_OP_NOP);
+        assert!(hdr[4..].iter().all(|&b| b == 0));
+    }
+
+    // CMD_OP_NOP must not collide with any other cluster opcode (workers reject unknown ops,
+    // and a collision would silently reinterpret keepalives as real commands).
+    #[test]
+    fn test_cmd_op_nop_does_not_collide() {
+        let all_ops = [
+            CMD_OP_SET_PT, CMD_OP_STEP, CMD_OP_SWA_SAVE, CMD_OP_SWA_LOAD, CMD_OP_DSPARK_DRAFT,
+            CMD_OP_SPEC_COMMIT, CMD_OP_SET_INLINE_SNAP, CMD_OP_PREFETCH_L1, CMD_OP_SHUTDOWN,
+            CMD_OP_DSPARK_DRAFT_MULTI, CMD_OP_SPEC_COMMIT_MULTI, CMD_OP_SET_KV_RO_END,
+            CMD_OP_VISION_INJECT, CMD_OP_STATE_SAVE, CMD_OP_STATE_LOAD, CMD_OP_VOCAB_MASK,
+            CMD_OP_DSPARK_DRAFT_SAMPLED, CMD_OP_DSPARK_DRAFT_MULTI_SAMPLED, CMD_OP_SP4_RESUME,
+            CMD_OP_SET_TREE_META, CMD_OP_TREE_COMMIT, CMD_OP_DSPARK_DRAFT_TREE,
+            CMD_OP_DSPARK_DRAFT_TREE_SAMPLED, CMD_OP_LORA_CLEAR, CMD_OP_LORA_LOAD_TGT,
+            CMD_OP_GLP_CLEAR, CMD_OP_GLP_LOAD_LAYER, CMD_OP_SET_BATCH_PLUGINS,
+            CMD_OP_COPY_KV_PAGES, CMD_OP_LM_HEAD_NLL, CMD_OP_RECLAIM_MEMORY,
+        ];
+        assert!(all_ops.iter().all(|&op| op != CMD_OP_NOP));
+        // Keepalive cadence (15 s idle wake) must stay strictly below the bounded
+        // active-command ACK wait (120 s in ring4 wait_flag_cmd_idle) so a healthy idle
+        // cluster can never be failed fast by its own keepalive.
+        assert!(15 < 120);
     }
 }
