@@ -1036,9 +1036,15 @@ static void engram_uring_cancel_and_drain(UringCtx* u, uint32_t* chead_io, size_
         memset(sqe, 0, sizeof(*sqe));
         sqe->opcode = IORING_OP_ASYNC_CANCEL;
 #if defined(IORING_ASYNC_CANCEL_ALL) && defined(IORING_ASYNC_CANCEL_ANY)
+        /* Pin the uapi bit values — a renumbered header would silently change cancel
+         * semantics (and the fallback below must then be re-derived). */
+        _Static_assert(IORING_ASYNC_CANCEL_ALL == (1U << 0) && IORING_ASYNC_CANCEL_ANY == (1U << 2),
+                       "unexpected IORING_ASYNC_CANCEL bit values");
         sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
 #elif defined(IORING_ASYNC_CANCEL_ALL)
-        /* Linux UAPI: IORING_ASYNC_CANCEL_ALL = 1U<<0, CANCEL_FD = 1U<<1, CANCEL_ANY = 1U<<2. */
+        /* older headers may lack IORING_ASYNC_CANCEL_ANY. The uapi value is (1U << 2);
+         * (1U << 1) is IORING_ASYNC_CANCEL_FD — with the zeroed sqe->fd that would key
+         * cancellation on fd 0 and make the cancel a silent no-op. */
         sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | (1U << 2);
 #else
         sqe->cancel_flags = (1U << 0) | (1U << 2);
@@ -1300,9 +1306,29 @@ static int engram_hf_read_rows_uring(
         if (rc0 != 0) rc = rc0;
         /* Broadcast wakes all 1..n_queues-1 workers and each updates w_done_epoch[q] = ep; join all before returning. */
         for (int q = 1; q < r->n_queues; ++q) {
+            /* bounded completion wait — the old pure spin had no deadline, so a stuck
+             * worker (kernel-level NVMe hang etc.) pinned this core at 100% forever. Spin ~25 ms
+             * actively for the normal sub-millisecond case, then usleep backoff; after a generous
+             * 120 s absolute cap (>> the 15 s per-batch io_uring deadline inside the worker) log
+             * and fail the batch instead of hanging the whole engine. */
+            const uint64_t w_dl = now_ms_u64() + 120000ULL;
+            uint32_t w_spins = 0;
             while (__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE) < ep) {
-                engram_cpu_relax();
+                if (++w_spins < 25000u) {
+                    engram_cpu_relax();
+                    continue;
+                }
+                usleep(200);
+                uint64_t now = now_ms_u64();
+                if (now >= w_dl) {
+                    fprintf(stderr, "[WenFeng Engram] ERROR: worker q=%d completion wait exceeded 120s (ep=%llu done=%llu) — failing batch\n",
+                            q, (unsigned long long)ep, (unsigned long long)__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE));
+                    if (rc == 0) rc = -7;
+                    break;
+                }
             }
+            /* on timeout skip this queue's stale w_rc (never completed for this epoch). */
+            if (__atomic_load_n(&r->w_done_epoch[q], __ATOMIC_ACQUIRE) < ep) continue;
             if (r->w_rc[q] != 0 && rc == 0) rc = r->w_rc[q];
         }
     } else {
