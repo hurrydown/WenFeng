@@ -725,6 +725,7 @@ pub struct ResidentClusterEngine {
     tiered_kv: TieredKvStore,
     tree_active: bool,
     active_batch_has_plugins: bool,
+    hidden_probe_active: bool,
     vocab_mask_set: bool,
     last_lm_head_m: i32,
 }
@@ -1324,6 +1325,7 @@ impl ResidentClusterEngine {
                 },
                 tree_active: false,
                 active_batch_has_plugins: false,
+                hidden_probe_active: false,
                 vocab_mask_set: false,
                 last_lm_head_m: 1,
             })
@@ -2937,6 +2939,100 @@ impl ResidentClusterEngine {
     }
 
     /// Evaluates exact 129,280-vocab FP64 NLL / Perplexity on `cont_ids` given `prompt_ids`.
+    /// Captures exact per-layer (`40 × 5120`) last-token 4-stream mean residual activations
+    /// on the unmodified base model for analytical LoRA/GLP subspace baking.
+    pub fn probe_hidden_head(
+        &mut self,
+        slot: i32,
+        prompt_ids: &[i32],
+    ) -> Result<Vec<f32>, String> {
+        if prompt_ids.is_empty() || prompt_ids.len() > 512 {
+            return Err("probe_hidden prompt_ids length must be in 1..=512".into());
+        }
+        const PAD: i32 = 2;
+        const LAYERS: usize = 40;
+        const STREAMS: usize = 4;
+        const HIDDEN: usize = 5120;
+        let plen = prompt_ids.len();
+        let et_v: Vec<[i32; 4]> = (0..plen)
+            .map(|idx| {
+                let t0 = prompt_ids[idx];
+                let t1 = if idx >= 1 { prompt_ids[idx - 1] } else { PAD };
+                let t2 = if idx >= 2 { prompt_ids[idx - 2] } else { PAD };
+                let t3 = if idx >= 3 { prompt_ids[idx - 3] } else { PAD };
+                [t0, t1, t2, t3]
+            })
+            .collect();
+        let slots_v = vec![slot; plen];
+        let pos_v: Vec<i32> = (0..plen).map(|i| i as i32).collect();
+
+        // Ensure pure unmodified base weights during hidden-state probing
+        let zero_ids = vec![0i32; plen];
+        let zero_sc = vec![0.0f32; plen];
+        self.set_batch_plugins_head(&zero_ids, &zero_sc, &zero_ids, &zero_sc)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let rc = unsafe { wenfeng_kernels::nr_engine_set_hidden_probe(self.gpu, 1) };
+            if rc != 0 {
+                return Err(format!("nr_engine_set_hidden_probe(1) failed: rc={rc}"));
+            }
+        }
+        self.hidden_probe_active = true;
+        let fwd_res = self.forward_batch_head(&slots_v, prompt_ids, &pos_v, &et_v, LM_HEAD_SKIP);
+        self.hidden_probe_active = false;
+
+        let mut raw_bf16 = vec![0u16; LAYERS * STREAMS * HIDDEN];
+        let read_res: Result<(), String> = if fwd_res.is_ok() {
+            #[cfg(target_os = "linux")]
+            {
+                let rrc = unsafe {
+                    wenfeng_kernels::nr_engine_read_hidden_probe(self.gpu, raw_bf16.as_mut_ptr())
+                };
+                if rrc != 0 {
+                    Err(format!("nr_engine_read_hidden_probe failed: rc={rrc}"))
+                } else {
+                    Ok(())
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = wenfeng_kernels::nr_engine_set_hidden_probe(self.gpu, 0);
+        }
+
+        fwd_res?;
+        read_res?;
+
+        // Compute 4-stream FP32 mean per layer with identical sink-outlier clamp (`|h| <= 1024.0`)
+        // as `nr_glp_steer_h4_kernel` so basis directions match runtime GLP/LoRA dot products cleanly.
+        let mut out = vec![0.0f32; LAYERS * HIDDEN];
+        for l in 0..LAYERS {
+            let l_base = l * STREAMS * HIDDEN;
+            let o_base = l * HIDDEN;
+            for h in 0..HIDDEN {
+                let mut acc = 0.0f32;
+                let mut cnt = 0.0f32;
+                for s in 0..STREAMS {
+                    let v = f32::from_bits((raw_bf16[l_base + s * HIDDEN + h] as u32) << 16);
+                    if v.is_finite() && v.abs() <= 1024.0 {
+                        acc += v;
+                        cnt += 1.0;
+                    }
+                }
+                out[o_base + h] = if cnt > 0.0 { acc / cnt } else { 0.0 };
+            }
+        }
+        Ok(out)
+    }
+
     /// - `decode_ref == true`: feeds every prompt token sequentially at `M=1` (pure native decode gold reference).
     /// - `decode_ref == false`: feeds `prompt_ids` via exact production chunked SP=4 / TP=4 prefill, then scores `cont_ids` at `M=1`.
     pub fn eval_nll_head(
@@ -4653,12 +4749,13 @@ impl ResidentClusterEngine {
                     // Unlock FULL 1M-Context SEG_GRAPH (including M=1 for 100% BINV=1 T=0 cold vs cached parity!)
                     let seg_graph_on = use_bf16 == 2
                         && !self.active_batch_has_plugins
+                        && !self.hidden_probe_active
                         && m >= 1
                         && m <= 512
                         && max_pos <= 1_048_576
                         && rcfg.seg_graph;
 
-                    let active_plugins = self.active_batch_has_plugins;
+                    let active_plugins = self.active_batch_has_plugins || self.hidden_probe_active;
                     let run_seg = |seg_id: i32, l_start: usize, l_end: usize, ring: &mut wenfeng_fabric::Ring4Session| -> Result<(), String> {
                         if seg_graph_on {
                             let lrc = unsafe {

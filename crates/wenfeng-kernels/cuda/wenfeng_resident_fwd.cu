@@ -529,6 +529,8 @@ struct NrEngineCtx {
     int                batch_has_lora;
     int                batch_has_glp;
     int                skip_next_glp_l20;
+    __nv_bfloat16     *d_probe_h4_last;   // Lazily allocated [40, 4, 5120] BF16 for opt-in activation probing (NULL when idle!)
+    int                probe_h4_enabled;
 };
 
 static inline bool nr_has_lora_target_sp4(const NrEngineCtx* c, int layer_id, int tgt_id) {
@@ -2381,10 +2383,10 @@ extern "C" int nr_engine_layer_attn_batch(
         }
     }
 
-    const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
+    const bool can_graph_m1 = (M == 1 && !use_bf16 && !c->batch_has_lora && !c->batch_has_glp && !c->probe_h4_enabled && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     const bool can_graph_spec = (M >= 6 && M <= 16 && use_bf16 >= 2 && is_same_slot && c->spec_active_count > 0
-                                 && !c->batch_has_lora && !c->batch_has_glp
+                                 && !c->batch_has_lora && !c->batch_has_glp && !c->probe_h4_enabled
                                  && c->d_rdma_mapped && h_attn_partial == c->h_rdma_pinned
                                  && !nr_is_idx_source_layer(layer_id) && c->inline_snap_id < 0);
     cudaGraphExec_t* graph_slot = can_graph_m1 ? &c->attn_m1_graph[layer_id]
@@ -2441,6 +2443,14 @@ extern "C" int nr_engine_layer_attn_batch(
             L.turbo_fp4 ? c->d_x_f16 : nullptr,
             L.turbo_fp4 ? nullptr : c->d_x_fp8,
             L.turbo_fp4 ? nullptr : c->d_x_sc, M, 0);
+    }
+    // Opt-in last-token residual activation capture for analytical LoRA/GLP baking (0 ns overhead when NULL/disabled)
+    if (c->probe_h4_enabled && c->d_probe_h4_last && M > 0 && !capturing) {
+        WENFENG_CHECK(cudaMemcpyAsync(
+            c->d_probe_h4_last + static_cast<size_t>(layer_id) * kNH4,
+            c->d_h4 + static_cast<size_t>(M - 1) * kNH4,
+            static_cast<size_t>(kNH4) * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, c->stream));
     }
     // 1b. Capture exact 4-stream mean taps BEFORE layers 37, 38, 39 (after prev-layer FFN post-update!)
     if (c->dspark_loaded && layer_id >= 37 && layer_id <= 39) {
@@ -9367,6 +9377,7 @@ extern "C" void nr_engine_destroy(void* handle) {
     cudaFree(c->d_row_lora_id); cudaFree(c->d_row_lora_scale);
     cudaFree(c->d_row_glp_id); cudaFree(c->d_row_glp_alpha);
     cudaFree(c->d_lora_z);
+    cudaFree(c->d_probe_h4_last);
     for (int a = 1; a < kNMaxLoraAdapters; ++a) {
         for (int l = 0; l < kNLayers; ++l) {
             for (int t = 0; t < kLoraNumTargets; ++t) {
@@ -9723,5 +9734,33 @@ extern "C" int nr_engine_set_batch_plugins(
             WENFENG_CHECK(cudaMemcpy(c->d_row_glp_alpha, h_glp_alphas, static_cast<size_t>(M) * 4ULL, cudaMemcpyHostToDevice));
         }
     }
+    return 0;
+}
+
+extern "C" int nr_engine_set_hidden_probe(void* handle, int enable) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c) return -1;
+    if (enable) {
+        if (!c->d_probe_h4_last) {
+            const size_t bytes = static_cast<size_t>(kNLayers) * static_cast<size_t>(kNH4) * sizeof(__nv_bfloat16);
+            if (cudaMalloc(&c->d_probe_h4_last, bytes) != cudaSuccess) {
+                c->d_probe_h4_last = nullptr;
+                c->probe_h4_enabled = 0;
+                return -2;
+            }
+        }
+        c->probe_h4_enabled = 1;
+    } else {
+        c->probe_h4_enabled = 0;
+    }
+    return 0;
+}
+
+extern "C" int nr_engine_read_hidden_probe(void* handle, uint16_t* out_bf16) {
+    auto* c = static_cast<NrEngineCtx*>(handle);
+    if (!c || !c->d_probe_h4_last || !out_bf16) return -1;
+    const size_t bytes = static_cast<size_t>(kNLayers) * static_cast<size_t>(kNH4) * sizeof(__nv_bfloat16);
+    WENFENG_CHECK(cudaStreamSynchronize(c->stream));
+    WENFENG_CHECK(cudaMemcpy(out_bf16, c->d_probe_h4_last, bytes, cudaMemcpyDeviceToHost));
     return 0;
 }

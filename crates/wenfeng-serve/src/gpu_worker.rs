@@ -1279,6 +1279,11 @@ pub enum GpuCommand {
         use_ced: bool,
         reply_tx: Sender<Result<NllEvalResult, String>>,
     },
+    ProbeHidden {
+        lease: SlotLease,
+        prompt_ids: Vec<i32>,
+        reply_tx: Sender<Result<Vec<f32>, String>>,
+    },
     EvalPromptLogprobs {
         lease: SlotLease,
         prompt_ids: Vec<i32>,
@@ -5048,6 +5053,20 @@ fn accept_job(
             let res = engine
                 .sync_slot_page_tables_head(slot_id, &pt)
                 .and_then(|()| engine.eval_nll_head(slot_id, &prompt_ids, &cont_ids, decode_ref, use_ced));
+            drop(lease);
+            let _ = reply_tx.send(res);
+            return Ok(());
+        }
+        GpuCommand::ProbeHidden {
+            lease,
+            prompt_ids,
+            reply_tx,
+        } => {
+            let slot_id = lease.slot_id as i32;
+            let pt = lease.snapshot_page_tables();
+            let res = engine
+                .sync_slot_page_tables_head(slot_id, &pt)
+                .and_then(|()| engine.probe_hidden_head(slot_id, &prompt_ids));
             drop(lease);
             let _ = reply_tx.send(res);
             return Ok(());

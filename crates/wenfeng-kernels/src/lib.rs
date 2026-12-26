@@ -670,4 +670,6 @@ extern "C" {
         h_glp_alphas: *const f32,
         m: i32,
     ) -> i32;
+    pub fn nr_engine_set_hidden_probe(handle: *mut std::ffi::c_void, enable: i32) -> i32;
+    pub fn nr_engine_read_hidden_probe(handle: *mut std::ffi::c_void, out_bf16: *mut u16) -> i32;
 }

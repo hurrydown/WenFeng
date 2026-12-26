@@ -5462,6 +5462,113 @@ fn handle_nll(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::
     }
 }
 
+fn encode_base64_std(data: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(TBL[((n >> 6) & 63) as usize] as char);
+        out.push(TBL[(n & 63) as usize] as char);
+        i += 3;
+    }
+    match data.len() - i {
+        1 => {
+            let n = (data[i] as u32) << 16;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(TBL[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `POST /v1/probe/hidden` — Captures exact `[40, 5120]` last-token 4-stream mean residual
+/// activations on the unmodified base model for analytical LoRA/GLP subspace baking.
+fn handle_probe_hidden(stream: &mut TcpStream, state: &AppState, body: &str) -> std::io::Result<()> {
+    let Ok(val) = parse_json(body) else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
+    };
+    let (mut params, effort_str) = extract_sampling(&val, state, default_chat_thinking());
+    let prompt_ids: Vec<i32> = if let Some(arr) = val.get("messages").and_then(|v| v.as_arr()) {
+        let mut messages = Vec::with_capacity(arr.len());
+        for m in arr {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            messages.push(ChatMessage::text(&role, &content));
+        }
+        if messages.is_empty() {
+            return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"messages must be non-empty\"}");
+        }
+        apply_explicit_effort_hint(effort_str.as_deref(), params.thinking, &mut messages);
+        let (ids, _) = state.tok.apply_chat_template_multimodal(&messages, params.thinking);
+        ids
+    } else if let Some(p) = val.get("prompt").and_then(|v| v.as_str()) {
+        state.tok.encode(p, true)
+    } else {
+        return send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing messages or prompt\"}");
+    };
+    if prompt_ids.is_empty() || prompt_ids.len() > 512 {
+        return send_http(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            "{\"error\":\"probe prompt length must be in 1..=512 tokens\"}",
+        );
+    }
+    let Some(ref gpu_tx) = state.gpu_tx else {
+        return send_http(stream, "503 Service Unavailable", "application/json", "{\"error\":\"live GPU cluster required\"}");
+    };
+    params.max_tokens = 1;
+    let mut cold_alloc = vec![-1i32; prompt_ids.len()];
+    cold_alloc[0] = -999_998;
+    let lease = match state.sched.acquire_slot_ex(&params, &cold_alloc, false) {
+        Ok(l) => l,
+        Err(e) => return send_acquire_error_openai(stream, e),
+    };
+    let plen = prompt_ids.len();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if gpu_tx
+        .send(GpuCommand::ProbeHidden {
+            lease,
+            prompt_ids,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return send_http(stream, "500 Internal Server Error", "application/json", "{\"error\":\"gpu channel closed\"}");
+    }
+    match reply_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Ok(vec_f32)) => {
+            let mut bytes = Vec::with_capacity(vec_f32.len() * 4);
+            for v in &vec_f32 {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let b64 = encode_base64_std(&bytes);
+            let resp = format!(
+                "{{\"layers\":40,\"hidden_dim\":5120,\"prompt_tokens\":{plen},\"hidden_f32_b64\":\"{b64}\"}}"
+            );
+            send_http(stream, "200 OK", "application/json", &resp)
+        }
+        Ok(Err(e)) => {
+            let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
+            send_http(stream, "500 Internal Server Error", "application/json", &resp)
+        }
+        Err(_) => send_http(stream, "504 Gateway Timeout", "application/json", "{\"error\":\"probe_hidden timeout\"}"),
+    }
+}
+
 /// Maps state-pin admission errors to clean HTTP statuses:
 /// malformed requests -> 400, unknown state -> 404, pinned-state budget / handle-cap / KV
 /// capacity rejection -> 503 (never 500 or a panic for budget exhaustion).
@@ -7430,6 +7537,7 @@ fn dispatch_http_request(
             }
         }
         ("POST", "/v1/nll") => handle_nll(write_stream, state, body),
+        ("POST", "/v1/probe/hidden") => handle_probe_hidden(write_stream, state, body),
         ("POST", "/v1/plugins/lora/load") => handle_plugin_lora_load(write_stream, state, body),
         ("POST", "/v1/plugins/lora/unload") => handle_plugin_lora_unload(write_stream, state, body),
         ("POST", "/v1/plugins/glp/load") => handle_plugin_glp_load(write_stream, state, body),
