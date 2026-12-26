@@ -170,6 +170,41 @@ static int recv_all(int fd, void* buf, size_t len) {
     return 0;
 }
 
+/* Bounded TCP transfer with a *progress-based* idle timeout for the >64 KiB bcast_cmd
+ * path. The old fixed 30 s SO_SNDTIMEO/RCVTIMEO wall clock could false-abort a live broadcast
+ * whenever a peer was merely busy (e.g. mid large-prefill) and not yet draining the socket,
+ * even though bytes were flowing. Now the 30 s limit applies to the time WITHOUT progress
+ * (every transferred byte resets it), plus a 300 s absolute cap so a silently dead peer still
+ * aborts well inside the 600 s relaunch window instead of the kernel's ~15 min retransmit
+ * timeout. POLLERR/HUP/NVAL abort immediately (peer gone). */
+#define RING4_TCP_IDLE_SEC 30
+#define RING4_TCP_TOTAL_SEC 300
+static int sock_xfer_bounded(int fd, void* buf, size_t nbytes, int is_send) {
+    size_t done = 0;
+    const double t0 = now_us();
+    while (done < nbytes) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = is_send ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, RING4_TCP_IDLE_SEC * 1000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) { errno = ETIMEDOUT; return -1; }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) { errno = EPIPE; return -1; }
+        ssize_t n;
+        if (is_send) n = send(fd, (const uint8_t*)buf + done, nbytes - done, MSG_NOSIGNAL);
+        else         n = recv(fd, (uint8_t*)buf + done, nbytes - done, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        if (n == 0) { errno = ECONNRESET; return -1; }
+        done += (size_t)n;
+        if (now_us() - t0 > (double)RING4_TCP_TOTAL_SEC * 1000000.0) { errno = ETIMEDOUT; return -1; }
+    }
+    return 0;
+}
+
 static int auto_detect_rocev2_ipv4_gid(struct ibv_context* ctx, const char* dev_name, uint8_t port_num) {
     struct ibv_port_attr pattr;
     memset(&pattr, 0, sizeof(pattr));
@@ -608,6 +643,20 @@ static int post_dual_write_and_flag(
     return ibv_wr_complete(r->qpx);
 }
 
+/* One-line fault diagnostics for the
+ * CMD/collective channel. Every -2/-3 return used to be silent, so intermittent head
+ * FATALs (bcast_cmd rc=-2) and worker exits (recv cmd rc=-3) could not be root-caused.
+ * These failure paths are terminal for the caller (ring4_latch_fault + error return), so
+ * unbounded logging is safe and the normal (success) path pays nothing. Complements —
+ * does not replace — the ring4_latch_fault CAS latch (first fault code wins);
+ * rule at every -2/-3 site: ring4_fault_log BEFORE ring4_latch_fault. */
+static void ring4_fault_log(int rank, const char* site, uint64_t ep, const RailLink* r, int rc) {
+    fprintf(stderr,
+            "[WenFeng Ring4 FAULT] rank=%d site=%s ep=%llu dev=%s qp_state=%d rc=%d errno=%d(%s)\n",
+            rank, site, (unsigned long long)ep, r ? r->dev_name : "?",
+            (r && r->qp) ? (int)r->qp->state : -1, rc, errno, strerror(errno));
+}
+
 static int drain_one_cq(RailLink* r) {
     struct ibv_wc wc;
     double deadline = 0.0;
@@ -616,10 +665,26 @@ static int drain_one_cq(RailLink* r) {
     while ((n = ibv_poll_cq(r->cq, 1, &wc)) == 0) {
         if ((++spins & 4095u) == 0) {
             if (deadline == 0.0) deadline = now_us() + 5000000.0;
-            else if (now_us() > deadline) return -1;
+            else if (now_us() > deadline) {
+                /* Fault diagnostics: CQ drain timeout was silent; log device + QP state
+                 * so intermittent head FATALs (bcast_cmd rc=-2) can be root-caused. */
+                fprintf(stderr, "[WenFeng Ring4 FAULT] drain_one_cq TIMEOUT 5s dev=%s qp_state=%d\n",
+                        r->dev_name, r->qp ? (int)r->qp->state : -1);
+                return -1;
+            }
         }
     }
-    if (n < 0 || wc.status != IBV_WC_SUCCESS) return -2;
+    if (n < 0 || wc.status != IBV_WC_SUCCESS) {
+        /* Fault diagnostics: capture WC error detail (status/opcode/vendor_err/wr_id)
+         * that previously vanished with the bare -2 return. Covers all call sites
+         * (in-function change); error paths only, hot path untouched. */
+        fprintf(stderr,
+                "[WenFeng Ring4 FAULT] drain_one_cq WC error dev=%s qp_state=%d n=%d status=%d opcode=%d vendor_err=0x%x wr_id=0x%llx qp_num=%u\n",
+                r->dev_name, r->qp ? (int)r->qp->state : -1, n,
+                (int)wc.status, (int)wc.opcode, wc.vendor_err,
+                (unsigned long long)wc.wr_id, wc.qp_num);
+        return -2;
+    }
     return 0;
 }
 
@@ -2704,7 +2769,7 @@ int wenfeng_ring4_allreduce_f32(void* handle, float* buf, size_t n_floats) {
     return 0;
 }
 
-static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int tcp_fd, double timeout_us) {
+static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int tcp_fd, double timeout_us, const char* site) {
     /* Fast active spin (~25 ms) for 3.5 us decode/prefill wakeup, then 200 us sleep (0% idle CPU!)
      * with periodic peer-alive TCP poll + peek so workers exit promptly on head disconnect or power loss
      * (TCP_KEEPALIVE detects silent peer power-loss in ~25s and surfaces POLLERR/POLLHUP/ETIMEDOUT).
@@ -2722,6 +2787,12 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
         usleep(200);
         if ((++sleeps & 511u) == 0) {
             if (deadline > 0.0 && now_us() > deadline) {
+                /* Fault diagnostics: distinguish bounded-deadline expiry from TCP peer faults.
+                 * Only fires when timeout_us > 0 (active-command ACK waits); idle f_cw/f_ccw
+                 * waits (timeout_us == 0) stay unbounded by design — timeout_us semantics
+                 * (0.0 idle / 120s ack) are UNCHANGED by this port. */
+                fprintf(stderr, "[WenFeng Ring4 FAULT] wait_flag_cmd_idle TIMEOUT timeout_us=%.0f site=%s fd=%d\n",
+                        timeout_us, site, tcp_fd);
                 return -1;
             }
             if (tcp_fd >= 0) {
@@ -2731,11 +2802,15 @@ static int wait_flag_cmd_idle(volatile uint64_t* flag_ptr, uint64_t epoch, int t
                 pfd.revents = 0;
                 int prc = poll(&pfd, 1, 0);
                 if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    fprintf(stderr, "[WenFeng Ring4 FAULT] wait_flag_cmd_idle peer TCP fault site=%s fd=%d revents=0x%x\n",
+                            site, tcp_fd, pfd.revents);
                     return -1;
                 }
                 uint8_t probe = 0;
                 ssize_t r = recv(tcp_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
                 if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    fprintf(stderr, "[WenFeng Ring4 FAULT] wait_flag_cmd_idle peer closed/err site=%s fd=%d r=%zd errno=%d\n",
+                            site, tcp_fd, r, errno);
                     return -1;
                 }
             }
@@ -2772,63 +2847,103 @@ int wenfeng_ring4_bcast_cmd(void* handle, void* buf, size_t nbytes) {
         if (h->rank == 0) {
             memcpy(h->slab + slot_off, buf, nbytes);
             if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) { ring4_latch_fault(h, -2); return -2; }
+                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) {
+                ring4_fault_log(0, "bcast_cmd rank0 post CW", ep, &h->next_r[0], -2);
+                ring4_latch_fault(h, -2); return -2; }
             if (post_write_and_flag(&h->prev_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) { ring4_latch_fault(h, -2); return -2; }
-            if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) { ring4_latch_fault(h, -2); return -2; }
+                                    CMD_CCW_OFF + slot * 8ULL, &tx_f[1], ep) != 0) {
+                ring4_fault_log(0, "bcast_cmd rank0 post CCW", ep, &h->prev_r[0], -2);
+                ring4_latch_fault(h, -2); return -2; }
+            if (drain_one_cq(&h->next_r[0]) != 0 || drain_one_cq(&h->prev_r[0]) != 0) {
+                ring4_fault_log(0, "bcast_cmd rank0 drain", ep, &h->next_r[0], -2);
+                ring4_latch_fault(h, -2); return -2; }
             if ((ep & 31ULL) == 0ULL) {
                 /* Active in-flight ring credit ACK: bound at 120s so a dead rank 1/2 cannot hang rank 0. */
-                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[3], 120000000.0) != 0) { ring4_latch_fault(h, -2); return -2; }
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[3], 120000000.0, "rank0 ack-wait") != 0) {
+                    ring4_fault_log(0, "bcast_cmd rank0 ack-wait", ep, &h->next_r[0], -2);
+                    ring4_latch_fault(h, -2); return -2; }
             }
         } else if (h->rank == 1) {
-            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0], 0.0) != 0) { ring4_latch_fault(h, -3); return -3; }
+            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0], 0.0, "rank1 cw-wait") != 0) {
+                ring4_fault_log(1, "bcast_cmd rank1 cw-wait", ep, &h->next_r[0], -3);
+                ring4_latch_fault(h, -3); return -3; }
             if (post_write_and_flag(&h->next_r[0], h->slab, slot_off, slot_off, nbytes,
-                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) { ring4_latch_fault(h, -3); return -3; }
+                                    CMD_CW_OFF + slot * 8ULL, &tx_f[0], ep) != 0) {
+                ring4_fault_log(1, "bcast_cmd rank1 post CW", ep, &h->next_r[0], -3);
+                ring4_latch_fault(h, -3); return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
-            if (drain_one_cq(&h->next_r[0]) != 0) { ring4_latch_fault(h, -3); return -3; }
+            if (drain_one_cq(&h->next_r[0]) != 0) {
+                ring4_fault_log(1, "bcast_cmd rank1 drain", ep, &h->next_r[0], -3);
+                ring4_latch_fault(h, -3); return -3; }
             if ((ep & 31ULL) == 0ULL) {
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { ring4_latch_fault(h, -3); return -3; }
-                if (drain_one_cq(&h->next_r[0]) != 0) { ring4_latch_fault(h, -3); return -3; }
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) {
+                    ring4_fault_log(1, "bcast_cmd rank1 ack post", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) {
+                    ring4_fault_log(1, "bcast_cmd rank1 ack drain", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
             }
         } else if (h->rank == 2) {
-            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0], 0.0) != 0) { ring4_latch_fault(h, -3); return -3; }
+            if (wait_flag_cmd_idle(f_cw, ep, h->peer_fds[0], 0.0, "rank2 cw-wait") != 0) {
+                ring4_fault_log(2, "bcast_cmd rank2 cw-wait", ep, &h->next_r[0], -3);
+                ring4_latch_fault(h, -3); return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0], 120000000.0) != 0) { ring4_latch_fault(h, -3); return -3; }
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0], 120000000.0, "rank2 ack-wait") != 0) {
+                    ring4_fault_log(2, "bcast_cmd rank2 ack-wait", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { ring4_latch_fault(h, -3); return -3; }
-                if (drain_one_cq(&h->next_r[0]) != 0) { ring4_latch_fault(h, -3); return -3; }
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) {
+                    ring4_fault_log(2, "bcast_cmd rank2 ack post", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) {
+                    ring4_fault_log(2, "bcast_cmd rank2 ack drain", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
             }
         } else {
-            if (wait_flag_cmd_idle(f_ccw, ep, h->peer_fds[0], 0.0) != 0) { ring4_latch_fault(h, -3); return -3; }
+            if (wait_flag_cmd_idle(f_ccw, ep, h->peer_fds[0], 0.0, "rank3 ccw-wait") != 0) {
+                ring4_fault_log(3, "bcast_cmd rank3 ccw-wait", ep, &h->next_r[0], -3);
+                ring4_latch_fault(h, -3); return -3; }
             memcpy(buf, h->slab + slot_off, nbytes);
             if ((ep & 31ULL) == 0ULL) {
-                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0], 120000000.0) != 0) { ring4_latch_fault(h, -3); return -3; }
+                if (wait_flag_cmd_idle(f_ack, ep, h->peer_fds[0], 120000000.0, "rank3 ack-wait") != 0) {
+                    ring4_fault_log(3, "bcast_cmd rank3 ack-wait", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
                 if (post_write_and_flag(&h->next_r[0], h->slab, 0, 0, 0,
-                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) { ring4_latch_fault(h, -3); return -3; }
-                if (drain_one_cq(&h->next_r[0]) != 0) { ring4_latch_fault(h, -3); return -3; }
+                                        CMD_ACK_OFF, &tx_f[2], ep) != 0) {
+                    ring4_fault_log(3, "bcast_cmd rank3 ack post", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
+                if (drain_one_cq(&h->next_r[0]) != 0) {
+                    ring4_fault_log(3, "bcast_cmd rank3 ack drain", ep, &h->next_r[0], -3);
+                    ring4_latch_fault(h, -3); return -3; }
             }
         }
         return 0;
     }
-    /* Large command (>64 KiB: vision embeddings, LoRA bundles, >16K prompts): enforce a bounded 30s
-     * socket timeout during active transfer so silent peer failure cannot stall the cluster for 15+ min. */
+    /* Large command (>64 KiB: vision embeddings, LoRA bundles, >16K prompts): bounded transfer
+     * with a progress-based idle timeout so silent peer failure cannot stall the
+     * cluster for 15+ min, while a slow-but-progressing peer is no longer false-aborted by a
+     * fixed 30 s wall clock. */
     if (h->rank == 0) {
         for (int r = 1; r < 4; ++r) {
-            set_sock_timeout_sec(h->peer_fds[r], 30);
-            int rc = send_all(h->peer_fds[r], buf, nbytes);
-            set_sock_timeout_sec(h->peer_fds[r], 0);
+            int rc = sock_xfer_bounded(h->peer_fds[r], buf, nbytes, 1);
             if (rc != 0) {
+                /* Fault log kept; transfer uses the bounded primitive
+                 * (sock_xfer_bounded: 30s no-progress + 300s cap). */
+                fprintf(stderr, "[WenFeng Ring4 FAULT] rank=0 site=bcast_cmd large TCP send peer=%d nbytes=%zu errno=%d(%s)\n",
+                        r, nbytes, errno, strerror(errno));
                 ring4_latch_fault(h, -2);
                 return -2;
             }
         }
     } else {
-        set_sock_timeout_sec(h->peer_fds[0], 30);
-        int rc = recv_all(h->peer_fds[0], buf, nbytes);
-        set_sock_timeout_sec(h->peer_fds[0], 0);
+        int rc = sock_xfer_bounded(h->peer_fds[0], buf, nbytes, 0);
         if (rc != 0) {
+            /* Fault log kept; transfer uses the bounded primitive
+             * (sock_xfer_bounded: 30s no-progress + 300s cap). */
+            fprintf(stderr, "[WenFeng Ring4 FAULT] rank=%d site=bcast_cmd large TCP recv nbytes=%zu errno=%d(%s)\n",
+                    h->rank, nbytes, errno, strerror(errno));
             ring4_latch_fault(h, -3);
             return -3;
         }
