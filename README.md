@@ -92,9 +92,13 @@ export NODE0=192.168.100.10 NODE1=192.168.100.11 NODE2=192.168.100.12 NODE3=192.
 ./scripts/launch_cluster.sh tune
 ./scripts/launch_cluster.sh up /data/models/deepseek-v4.1-flash-1214
 
-# 4. Run built-in pure-Rust certification suite
+# 4. Run built-in pure-Rust certification suite (`wenfeng bench --suite all`: 7 suites — single, prefill, conc, stall, det, ramp, poisson)
 ./target/release/wenfeng bench --url http://127.0.0.1:8199 --suite all
 ```
+
+### CLI Subcommands & Runtime Toggles
+
+The unified `wenfeng` binary ships `serve`, `worker`, `inspect`, `plan-memory`, `probe`, `bench`, `audit-sass`, `bench-ring4`, and `bench-engram`. `wenfeng inspect <hf-dir>` prints the on-disk safetensors inventory (per-dtype tensor counts and GiB), and `wenfeng plan-memory <hf-dir>` estimates the per-node resident vs. KV budget for both `--mode` paths before you launch. Two runtime toggles default to `1` (set `0` to disable): `WENFENG_SEG_GRAPH=1` keeps the multi-layer in-graph RDMA mailbox CUDA Graphs warm across `C=1..32`, while `WENFENG_SPEC_MEM=1` enables zero-overhead lossless per-alias `SpecMem` speculation state (in-memory per process; opt-in cross-restart persistence via `WENFENG_SPEC_MEM_PERSIST=1`). The default paged KV pool is `131,072` pages per rank (**`3.36M` tokens**); `WENFENG_KV_PAGES=262144` (or `--kv-pages 262144`) raises it to the **`6.71M`** hot-token pool — full ledger in [docs/KV_POOL_ANALYSIS.md](docs/KV_POOL_ANALYSIS.md).
 
 ### Hot-Plug LoRA / GLP &amp; Zero-Backprop Baking
 
